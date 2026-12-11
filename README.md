@@ -1,23 +1,33 @@
 # VRC Rewind
 
-VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard from your local VRChat logs and summarizes optional companion databases in weekly, monthly, and yearly rewinds.
+VRC Rewind is a Windows tray app made with Codex. It turns your local VRChat logs into a live dashboard and offline HTML rewinds. You can add history from companion apps such as VRCX and VRCX-0, and optionally share recorded activity between your own PCs.
 
-1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. If you have v1.0.1 or earlier, run Setup once to switch to Setup-based updates.
+## Install and configure
+
+1. Download `VRCRewind-Setup.exe` and choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. Setup is the app download published with new releases. [Download Windows Setup](https://github.com/lolitskoda/vrc-rewind/releases/latest/download/VRCRewind-Setup.exe)
 2. Open it and confirm the VRChat log folder. The default is `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`. Browse to the folder that contains `output_log*.txt` if yours is elsewhere.
-3. For historical rewinds, check **Settings → Companion databases**. The default paths are filled in where known. Browse to an alternate file or clear a field to disable that source.
+3. To bring in companion history, open **Settings → Companion databases**. Rewind fills in known default paths. Browse to an alternate file or clear a field to disable that source.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
 
-Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. Themes change the desktop dashboard. Exported HTML reports keep their own styling.
+If you have v1.0.1 or earlier, run Setup once to switch to Setup-based updates. Your settings, activity, and reports carry over. For an all-users installation, each Windows account keeps its own startup preference, settings, and activity database.
 
-Live collection starts with the logs still on disk and remembers its position as VRChat adds new lines. Automatic rewinds use the PC's local clock:
+## Live activity and rewinds
 
-- Weekly rewinds generate at midnight at the start of Sunday and cover the previous Sunday through Saturday.
-- Monthly rewinds generate at midnight on the first and cover the previous month.
-- Yearly rewinds generate at midnight on December 2 and cover January 1 through December 1. December 2 onward still appears in live activity and weekly and monthly rewinds.
+The dashboard shows world visits, players seen, and recent activity. Rewind reads the logs already on disk and remembers its position as VRChat adds new lines. Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. The theme applies to the desktop app. The HTML reports have their own styling.
 
-If Rewind was closed or the PC was asleep, it generates overdue reports when it next runs. You can still open or generate a report on demand in the Rewinds tab. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+Automatic reports use each PC’s local clock.
 
-Live activity and each companion's summaries appear separately so overlapping history is never added together.
+| Rewind | Generates at local midnight | Covers |
+| --- | --- | --- |
+| Weekly | Start of Sunday | The previous Sunday through Saturday |
+| Monthly | First day of the month | The previous calendar month |
+| Yearly | December 2 | January 1 through December 1 |
+
+December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. You can also generate or open a report on demand in the **Rewinds** tab. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+
+## Supported companion databases
+
+Rewind opens companion databases read-only. The Rewinds tab and HTML reports show each companion’s summary separately from VRChat log activity, so overlapping records stay distinguishable. Available metrics depend on the data each companion retained.
 
 | Companion | Default file or import |
 | --- | --- |
@@ -29,13 +39,9 @@ Live activity and each companion's summaries appear separately so overlapping hi
 | [vrclog-companion](https://github.com/vrclog/vrclog-companion) | `%LOCALAPPDATA%\vrclog\vrclog.sqlite`. Rewind counts recorded join and player observations. |
 | [VRChat Activity Tools](https://github.com/nukora/VRChatActivityTools) | Browse to the logger's `VRChatActivityLog.db`. |
 | [VRCX-NG](https://github.com/kurashizu/vrcx-ng) | Browse to `vrcx-ng.db` in that app's data folder. Rewind shows feed and notification counts. |
-| [Nexus](https://github.com/LunoviaVR/Nexus) | In Nexus, use **Settings → Privacy → Export decrypted copy**, then select the exported SQLite file. |
+| [Nexus by LunoviaVR](https://github.com/LunoviaVR/Nexus) | In Nexus, use **Settings → Privacy → Export decrypted copy**, then select the exported SQLite file. Export a fresh copy to pick up newer activity. |
 
-Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens companion databases read-only. The app uses the internet to check this repository and download updates. With automatic updates enabled, it checks at launch and every six hours, verifies Setup against the published SHA-256 checksum, and restarts after a per-user update. You can turn this off in Settings.
-
-If you upgraded from a portable build, Rewind offers Windows Setup when no installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
-
-An all-users installation shares the program and Start menu shortcut. Each Windows account keeps its own settings, startup preference, and activity database. When an all-users update is available, choose to run Windows Setup from Settings and approve it as an administrator.
+Rewind saves your selections in the `history_sources` section of `%LOCALAPPDATA%\VRCRewind\settings.json`. Existing VRCX paths carry over from older versions.
 
 ## Share activity between your PCs
 
@@ -43,7 +49,7 @@ An all-users installation shares the program and Start menu shortcut. Each Windo
 2. On one PC, open **LAN sync**, choose **Share from this PC**, select its LAN address, and save. If Windows Firewall asks, allow the app on private networks. The host listens on TCP port 47842.
 3. Choose **Copy code**. On each other PC, choose **Join another PC**, paste that code, and save.
 
-Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
+Sync is off by default. Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
 
 LAN sync shares recorded world visits and player activity. Raw logs, companion databases, companion-only history, account data, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
 
@@ -53,14 +59,22 @@ On each PC, open **LAN sync → Use a shared file**, choose the same writable `.
 
 Rewind uses the file to exchange activity while keeping a separate local database for each account. The file relies on your Windows share and file permissions, so give access only to people who should see the recorded activity.
 
+## Local data and updates
+
+Rewind stores activity, settings, and reports in `%LOCALAPPDATA%\VRCRewind`. Activity stays on your computer unless you enable sync. GitHub receives requests to check for and download updates. Your logs, databases, and reports stay out of those requests.
+
+With automatic updates enabled, Rewind checks at launch and every six hours, then verifies Windows Setup against the published SHA-256 checksum. Per-user updates install and restart Rewind automatically. All-users updates ask you to open Windows Setup and approve the update as an administrator. You can turn automatic updates off in **Settings**.
+
+If Rewind is running from an older portable copy with no registered installation, it offers to migrate you to Windows Setup. **Keep portable** dismisses the prompt. **Windows Setup** in Settings lets you install later.
+
 ## Build
 
-On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The portable executable is built at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
+On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The build puts the application binary at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
 To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup as the release download and updates the checksum manifest on the `release-updates` branch.
 
 ## Test and benchmark
 
-Run `python -m unittest discover -s tests -v` to exercise log parsing and migration, VRCX aggregation, HTML reports, the dashboard, both sync modes, and update verification. Tests use temporary data and loopback only. The release workflow also starts the portable executable and verifies both current-user and all-users installations on a Windows runner before publishing.
+Run `python -m unittest discover -s tests -v` to test log parsing and migration, companion schemas, report deadlines and HTML output, the dashboard and themes, both sync modes, and download verification. Tests use temporary fixtures and loopback connections. Before publishing, the Windows release workflow verifies the app binary, both installation scopes, and the silent per-user update.
 
 Run `python -m tests.benchmark` on Windows for a synthetic comparison with 400 log files and 100,000 events. It reports the median unchanged scan, the time to aggregate activity, peak Python allocations during aggregation, and the activity count.
