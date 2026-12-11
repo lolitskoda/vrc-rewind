@@ -89,6 +89,8 @@ def render_report(period, stamp, live, history):
 def save_report(folder, period, stamp, live, history):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{period.lower()}-{stamp}.html"
+    if not live and not history and path.is_file():
+        return path
     content = render_report(period, stamp, live, history)
     if not path.exists() or path.read_text(encoding="utf-8") != content:
         temporary = path.with_suffix(".tmp")

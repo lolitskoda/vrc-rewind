@@ -111,11 +111,14 @@ def history_paths(config, defaults):
     configured = settings.copy() if isinstance(settings, dict) else {}
     if "vrcx" not in configured and "vrcx" in config:
         configured["vrcx"] = config["vrcx"]
-    return {
-        key: Path(value) if isinstance(value, (str, Path)) and value else None
-        for key in HISTORY_SOURCES
-        if (value := configured.get(key, defaults.get(key))) is not None
-    }
+    paths = {}
+    for key, source in HISTORY_SOURCES.items():
+        value = configured.get(key, defaults.get(key))
+        if value is None:
+            continue
+        path = Path(value) if isinstance(value, (str, Path)) and value else None
+        paths[key] = path / source.filename if path and path.is_dir() else path
+    return paths
 
 
 def read_history(key, path):
@@ -186,22 +189,26 @@ class HistoryCache:
         self.data = {}
         self.errors = ""
 
-    def refresh(self, paths, now, force=False):
+    def refresh(self, paths, now, force=False, missing_sources=()):
         entries, errors = {}, []
         for key, path in paths.items():
             if path is None:
                 continue
             previous = self.entries.get(key)
+            source = HISTORY_SOURCES[key].name
             try:
                 marker = database_signature(path)
                 if marker[0] is None:
+                    if key in missing_sources:
+                        errors.append(f"{source} database file was not found. Check its path in Settings.")
                     continue
                 if previous and previous[:2] == (path, marker) and now - previous[2] < 1800 and not force:
                     entries[key] = previous
                 else:
                     entries[key] = path, marker, now, read_history(key, path)
+                if not entries[key][3]:
+                    errors.append(f"{source} database has no dated activity Rewind can use.")
             except (OSError, sqlite3.Error, ValueError):
-                source = HISTORY_SOURCES[key].name
                 errors.append("Nexus needs a readable SQLite export" if key == "nexus" else f"Could not read {source} history")
                 if previous and previous[0] == path:
                     entries[key] = previous[0], None, previous[2], previous[3]

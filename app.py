@@ -36,7 +36,7 @@ from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, rea
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 4)
+VERSION = (1, 0, 5)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -343,12 +343,21 @@ class App(QMainWindow):
         self.history = {}
         self.recaps = {}
         self.generated = set()
+        for path in REPORTS.glob("*.html"):
+            period, _, stamp = path.stem.partition("-")
+            if period in {"weekly", "monthly", "yearly"} and re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+                try:
+                    date.fromisoformat(stamp)
+                except ValueError:
+                    continue
+                self.generated.add((period.title(), stamp))
         self.scheduled = frozenset()
         self.checking = False
         self.setup_prompted = False
         self.setup_downloading = False
         self.setup_update = None
         self.period = "Weekly"
+        self.rewind_selections = {}
         self.ui_ready = False
         self.pending_view = {}
         try:
@@ -490,8 +499,13 @@ class App(QMainWindow):
         self.recap_date = QComboBox()
         self.recap_date.setMinimumWidth(205)
         self.recap_date.currentIndexChanged.connect(self.render_archive)
+        self.recap_date.activated.connect(self.remember_rewind_date)
         controls.addWidget(self.recap_date)
         content.addLayout(controls)
+        self.history_status = label("", "muted")
+        self.history_status.setWordWrap(True)
+        self.history_status.hide()
+        content.addWidget(self.history_status)
         self.empty = QFrame()
         self.empty.setObjectName("panel")
         empty_layout = QVBoxLayout(self.empty)
@@ -554,7 +568,7 @@ class App(QMainWindow):
             row.addWidget(field, 1)
             row.addWidget(button("Browse…", lambda _=False, source_key=key: self.pick_database(source_key)))
             companions.addLayout(row)
-        hint = label("Use the default locations or choose a local SQLite file. Clear a field to disable that source. "
+        hint = label("Use the default locations or enter the database path or its folder. Clear a field to disable that source. "
                      "Nexus requires a decrypted export from its Privacy settings.", "muted")
         hint.setWordWrap(True)
         companions.addWidget(hint)
@@ -915,7 +929,12 @@ class App(QMainWindow):
                     paths = history_paths(config, self.history_defaults)
                     archive_changed = False
                     if rebuild or paths != archive_paths or now >= archive_check:
-                        fresh = history.refresh(paths, now, force=rebuild)
+                        configured = config.get("history_sources")
+                        missing_sources = {"vrcx"}
+                        if isinstance(configured, dict):
+                            missing_sources.update(key for key, value in configured.items()
+                                                   if value and paths.get(key) != self.history_defaults.get(key))
+                        fresh = history.refresh(paths, now, force=rebuild, missing_sources=missing_sources)
                         archive_changed = fresh != archive
                         if archive_changed:
                             archive = fresh
@@ -985,16 +1004,20 @@ class App(QMainWindow):
 
     def select_period(self, period):
         self.period = period
-        self.refresh_dates(keep_date=False)
+        self.refresh_dates()
 
-    def refresh_dates(self, keep_date=True):
+    def remember_rewind_date(self, *_):
+        self.rewind_selections[self.period] = self.recap_date.currentData()
+
+    def refresh_dates(self):
         current = period_starts(date.today())[self.period]
-        selection = self.recap_date.currentData() if keep_date else None
-        available = {stamp for period, stamp in self.recaps.keys() | self.history.keys() | self.scheduled
-                     if period == self.period}
+        recorded = {stamp for period, stamp in self.recaps.keys() | self.history.keys() if period == self.period}
+        available = recorded | {stamp for period, stamp in self.scheduled | self.generated
+                                if period == self.period} | {current}
+        selection = self.rewind_selections.get(self.period)
         self.recap_date.blockSignals(True)
         self.recap_date.clear()
-        for stamp in sorted(available | {current}, reverse=True):
+        for stamp in sorted(available, reverse=True):
             start = date.fromisoformat(stamp)
             if self.period == "Weekly":
                 end = start + timedelta(days=6)
@@ -1004,7 +1027,9 @@ class App(QMainWindow):
             else:
                 formatted = str(start.year)
             self.recap_date.addItem(formatted + ("  ·  Current" if stamp == current else ""), stamp)
-        self.recap_date.setCurrentIndex(self.recap_date.findData(selection if selection in available else current))
+        if selection not in available:
+            selection = max(recorded, default=current)
+        self.recap_date.setCurrentIndex(self.recap_date.findData(selection))
         self.recap_date.blockSignals(False)
         self.render_archive()
 
@@ -1026,7 +1051,7 @@ class App(QMainWindow):
         generated = key in self.generated or key in self.scheduled
         self.empty.setVisible(not recap and not history and not generated)
         self.open_report.setVisible(bool(recap or history or generated))
-        self.recap_live.setVisible(bool(recap or generated))
+        self.recap_live.setVisible(bool(recap or (generated and not history)))
         self.recap_vrcx.setVisible(bool(history))
         if not stamp:
             return
@@ -1067,6 +1092,8 @@ class App(QMainWindow):
         if action == "data":
             live, recaps, history, status, archive_error, scheduled = value
             self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
+            self.history_status.setText(archive_error)
+            self.history_status.setVisible(bool(archive_error))
             for field, number in zip(self.live_stats, live[:4]):
                 field.setText(f"{number:,}")
             self.fill(self.worlds, live[4])

@@ -86,6 +86,45 @@ class DashboardTests(unittest.TestCase):
                     window.deleteLater()
                 self.assertFalse(window.worker_thread.is_alive())
 
+    def test_historical_vrcx_activity_is_selected_and_saved_without_vrchat_logs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            day = date(date.today().year - 1, 11, 15)
+            database = root / "VRCX.sqlite3"
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE gamelog_location(created_at TEXT, world_name TEXT)")
+                db.execute("INSERT INTO gamelog_location VALUES (?, 'VRCX Test World')", (f"{day}T18:00:00Z",))
+            original = database.read_bytes()
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"logs": str(root / "missing-logs"), "vrcx": str(root),
+                                            "updates": False, "startup": False}), encoding="utf-8")
+            reports = root / "rewinds"
+            with (
+                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=reports),
+                patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+                patch("app.LanSync"),
+            ):
+                window = app.App(self.qt)
+                try:
+                    loop = QEventLoop()
+                    window.dispatch.connect(lambda action, _: loop.quit() if action == "data" else None)
+                    QTimer.singleShot(3500, loop.quit)
+                    loop.exec()
+                    for period, stamp in app.period_starts(day).items():
+                        window.select_period(period)
+                        self.assertEqual(window.recap_date.currentData(), stamp)
+                        self.assertEqual(window.archive_source.currentData(), "vrcx")
+                        self.assertFalse(window.recap_vrcx.isHidden())
+                        self.assertTrue(window.recap_live.isHidden())
+                        report = reports / f"{period.lower()}-{stamp}.html"
+                        self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
+                        app.save_report(reports, period, stamp, None, None)
+                        self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
+                    self.assertEqual(database.read_bytes(), original)
+                finally:
+                    window.quit()
+                    window.deleteLater()
+
     def test_file_sync_mode_is_saved_separately(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
