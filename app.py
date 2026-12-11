@@ -35,13 +35,15 @@ from PIL import Image, ImageDraw
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
 from report import activity_bins, save_report
 
-VERSION = (0, 3, 0)
+VERSION = (0, 3, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
+VERSION_TAG = "v" + ".".join(map(str, VERSION))
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
 REPORTS = DATA / "rewinds"
 STARTUP = r"Software\Microsoft\Windows\CurrentVersion\Run"
+SETUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCRewind.lolitskoda_is1"
 APP_CHANNEL = "VRCRewind-" + hashlib.sha256(os.path.normcase(str(DATA)).encode()).hexdigest()[:24]
 UPDATE_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
@@ -78,17 +80,37 @@ exit 0
 """
 
 
-def stage_update(release, tag, executable):
-    url = f"{RELEASES}/download/{tag}/VRCRewind.exe"
+def installed_executable():
+    # Inno Setup registers per-user installs, including those made with v0.3.0.
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SETUP_KEY) as key:
+            folder, _ = winreg.QueryValueEx(key, "InstallLocation")
+        if not isinstance(folder, str) or not folder:
+            return None
+        executable = Path(folder) / "VRCRewind.exe"
+        return executable if executable.is_file() else None
+    except OSError:
+        return None
+
+
+def github_release(reference):
+    request = Request(f"https://api.github.com/repos/{REPO}/releases/{reference}",
+                      headers={"Accept": "application/vnd.github+json", "User-Agent": "VRC-Rewind"})
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def stage_download(release, tag, name, directory, suffix):
+    url = f"{RELEASES}/download/{tag}/{name}"
     asset = next((entry for entry in release.get("assets", [])
-                  if entry.get("browser_download_url") == url and entry.get("name") == "VRCRewind.exe"), {})
+                  if entry.get("browser_download_url") == url and entry.get("name") == name), {})
     digest = asset.get("digest") or ""
     size = asset.get("size") or 0
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or not 0 < size <= 128 * 1024 * 1024:
         raise ValueError("GitHub has not provided a verifiable Windows executable.")
     staged = None
     try:
-        with tempfile.NamedTemporaryFile(dir=executable.parent, prefix=".vrc-rewind-", suffix=".update",
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".vrc-rewind-", suffix=suffix,
                                          delete=False) as output:
             staged = Path(output.name)
             request = Request(url, headers={"User-Agent": "VRC-Rewind", "Accept": "application/octet-stream"})
@@ -122,7 +144,13 @@ def icon_image():
 def autostart(enabled):
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, STARTUP) as key:
         if enabled:
-            command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+            installed = installed_executable()
+            if installed:
+                command = [str(installed)]
+            elif getattr(sys, "frozen", False):
+                command = [sys.executable]
+            else:
+                command = [sys.executable, str(Path(__file__).resolve())]
             winreg.SetValueEx(key, "VRCRewind", 0, winreg.REG_SZ, subprocess.list2cmdline([*command, "--background"]))
         else:
             try:
@@ -271,6 +299,8 @@ class App(QMainWindow):
         self.recaps = {}
         self.generated = set()
         self.checking = False
+        self.setup_prompted = False
+        self.setup_downloading = False
         self.period = "Weekly"
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
@@ -296,6 +326,7 @@ class App(QMainWindow):
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
+        self.tray.messageClicked.connect(lambda: self.show_page(2, True))
         self.tray.activated.connect(self.tray_activated)
         self.tray.show()
         if not self.config:
@@ -313,6 +344,8 @@ class App(QMainWindow):
         self.timer.start(200)
         if "--skip-update" not in sys.argv and "--smoke-test" not in sys.argv:
             QTimer.singleShot(1800, self.periodic_update)
+        if "--smoke-test" not in sys.argv and getattr(sys, "frozen", False):
+            QTimer.singleShot(900, self.offer_setup)
 
     def make_ui(self):
         surface = QWidget()
@@ -459,6 +492,8 @@ class App(QMainWindow):
         actions.addWidget(button("Check for updates", lambda: self.check_updates(True)))
         self.update_label = button("GitHub releases", lambda: webbrowser.open(RELEASES))
         actions.addWidget(self.update_label)
+        if getattr(sys, "frozen", False) and not installed_executable():
+            actions.addWidget(button("Windows Setup", lambda: self.offer_setup(manual=True)))
         actions.addStretch()
         content.addLayout(actions)
         content.addStretch()
@@ -471,6 +506,58 @@ class App(QMainWindow):
             self.showNormal()
             self.raise_()
             self.activateWindow()
+            if getattr(sys, "frozen", False):
+                self.offer_setup()
+
+    def offer_setup(self, manual=False):
+        if installed_executable() or self.setup_downloading:
+            return
+        if not manual and (not self.config or self.config.get("keep_portable") or self.setup_prompted):
+            return
+        if not self.isVisible():
+            self.tray.showMessage("Windows Setup is available",
+                                  "Open VRC Rewind to install it for your Windows account or stay portable.")
+            return
+        self.setup_prompted = True
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Install VRC Rewind")
+        dialog.setText("VRC Rewind is running as a portable app.")
+        dialog.setInformativeText("Windows Setup adds a Start menu shortcut and keeps your current data, reports, and settings.")
+        install = dialog.addButton("Download and run Setup", QMessageBox.ButtonRole.AcceptRole)
+        keep = dialog.addButton("Keep portable", QMessageBox.ButtonRole.DestructiveRole)
+        later = dialog.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(later)
+        dialog.exec()
+        if dialog.clickedButton() == keep:
+            if self.config:
+                try:
+                    self.write_config(dict(self.config, keep_portable=True))
+                except OSError as error:
+                    QMessageBox.warning(self, "Could not save preference", str(error))
+        elif dialog.clickedButton() == install:
+            self.download_setup()
+
+    def download_setup(self):
+        self.setup_downloading = True
+        self.status.setText("Downloading and verifying Windows Setup…")
+        self.tray.showMessage("VRC Rewind", "Downloading and verifying Windows Setup.")
+
+        def download():
+            try:
+                release = github_release(f"tags/{VERSION_TAG}")
+                directory = DATA / "setup"
+                directory.mkdir(parents=True, exist_ok=True)
+                staged = stage_download(release, VERSION_TAG, "VRCRewind-Setup.exe", directory, ".exe")
+                path = directory / "VRCRewind-Setup.exe"
+                try:
+                    staged.replace(path)
+                finally:
+                    staged.unlink(missing_ok=True)
+                self.queue.put(("setup-ready", path))
+            except (OSError, ValueError):
+                logging.exception("Windows Setup download failed")
+                self.queue.put(("setup-failed", None))
+        threading.Thread(target=download, daemon=True).start()
 
     def tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -519,19 +606,23 @@ class App(QMainWindow):
         if vrcx and not Path(vrcx).is_file() and Path(vrcx) != DEFAULT_VRCX:
             QMessageBox.warning(self, "VRCX database", "Choose VRCX.sqlite3 or clear the field.")
             return
-        config = dict(logs=str(logs), vrcx=vrcx, startup=self.startup.isChecked(), updates=self.updates.isChecked())
+        config = dict(self.config, logs=str(logs), vrcx=vrcx, startup=self.startup.isChecked(),
+                      updates=self.updates.isChecked())
         try:
             if not os.getenv("VRC_REWIND_DATA"):
                 autostart(config["startup"])
-            temp = CONFIG.with_suffix(".tmp")
-            temp.write_text(json.dumps(config, indent=2), encoding="utf-8")
-            temp.replace(CONFIG)
+            self.write_config(config)
         except OSError as error:
             QMessageBox.warning(self, "Could not save settings", str(error))
             return
-        self.config = config
         self.changed.set()
         self.show_page(0)
+
+    def write_config(self, config):
+        temp = CONFIG.with_suffix(".tmp")
+        temp.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        temp.replace(CONFIG)
+        self.config = config
 
     def worker(self):
         last_config, archive, archive_at, archive_error = None, {}, 0, ""
@@ -680,6 +771,14 @@ class App(QMainWindow):
                 self.generated.add(key)
                 self.render_archive()
                 webbrowser.open(path.resolve().as_uri())
+            elif action == "setup-ready":
+                self.launch_setup(value)
+            elif action == "setup-failed":
+                self.setup_downloading = False
+                response = QMessageBox.question(self, "Windows Setup",
+                    "Setup could not be downloaded or verified. Open the GitHub release page?")
+                if response == QMessageBox.StandardButton.Yes:
+                    webbrowser.open(f"{RELEASES}/tag/{VERSION_TAG}")
             elif action == "install":
                 self.install(*value)
             elif action == "update-done":
@@ -698,16 +797,13 @@ class App(QMainWindow):
 
         def check():
             try:
-                request = Request(f"https://api.github.com/repos/{REPO}/releases/latest",
-                                  headers={"Accept": "application/vnd.github+json", "User-Agent": "VRC-Rewind"})
-                with urlopen(request, timeout=10) as response:
-                    release = json.load(response)
+                release = github_release("latest")
                 tag = release.get("tag_name", "")
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
                     if getattr(sys, "frozen", False):
-                        staged = stage_update(release, tag, Path(sys.executable))
+                        staged = stage_download(release, tag, "VRCRewind.exe", Path(sys.executable).parent, ".update")
                         self.queue.put(("install", (tag, staged, manual)))
                     else:
                         self.queue.put(("update", tag))
@@ -723,6 +819,15 @@ class App(QMainWindow):
             finally:
                 self.queue.put(("update-done", None))
         threading.Thread(target=check, daemon=True).start()
+
+    def launch_setup(self, path):
+        try:
+            subprocess.Popen([str(path)], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        except OSError as error:
+            self.setup_downloading = False
+            QMessageBox.warning(self, "Could not run Windows Setup", str(error))
+            return
+        self.quit()
 
     def install(self, tag, staged, manual):
         if not manual and not self.config.get("updates", True):

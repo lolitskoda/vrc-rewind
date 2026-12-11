@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 
 [Setup]
@@ -31,16 +31,31 @@ Name: "{userprograms}\VRC Rewind"; Filename: "{app}\VRCRewind.exe"
 Filename: "{app}\VRCRewind.exe"; Description: "Open VRC Rewind"; Flags: postinstall nowait skipifsilent
 
 [Code]
+const
+  StartupKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  StartupName = 'VRCRewind';
+
+function InstalledStartupCommand: String;
+begin
+  Result := '"' + ExpandConstant('{app}\VRCRewind.exe') + '" --background';
+end;
+
 function IsOurStartup: Boolean;
 var
   Command: String;
 begin
-  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VRCRewind', Command)
-    and (CompareText(Command, '"' + ExpandConstant('{app}\VRCRewind.exe') + '" --background') = 0);
+  Result := RegQueryStringValue(HKCU, StartupKey, StartupName, Command)
+    and (CompareText(Command, InstalledStartupCommand) = 0);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and RegValueExists(HKCU, StartupKey, StartupName) then
+    RegWriteStringValue(HKCU, StartupKey, StartupName, InstalledStartupCommand);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usUninstall) and IsOurStartup then
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'VRCRewind');
+    RegDeleteValue(HKCU, StartupKey, StartupName);
 end;
