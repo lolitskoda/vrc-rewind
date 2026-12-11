@@ -12,6 +12,7 @@ DefaultDirName={autopf}\VRC Rewind
 DefaultGroupName=VRC Rewind
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
+UsePreviousPrivileges=no
 ArchitecturesAllowed=x64compatible
 DisableProgramGroupPage=yes
 OutputDir=dist

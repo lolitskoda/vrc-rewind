@@ -13,7 +13,7 @@ Live activity and VRCX summaries are displayed separately so overlapping data st
 
 Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens the VRCX database read-only. The app uses the internet to check this repository’s GitHub Releases and download updates. With automatic updates enabled, it reads the release manifest at launch and every six hours, verifies the download against the published SHA-256 checksum, and restarts into the new version. You can turn this off in Settings.
 
-If you upgraded from a portable build, Rewind offers Windows Setup when no per-user installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
+If you upgraded from a portable build, Rewind offers Windows Setup when no installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
 
 An all-users installation shares the program and Start menu shortcut. Each Windows account keeps its own settings, startup preference, and activity database. When an all-users update is available, choose to run Windows Setup from Settings and approve it as an administrator.
 
