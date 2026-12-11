@@ -32,8 +32,9 @@ from PySide6.QtWidgets import (
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, LogCollector, live_data, open_store, period_starts, signature, vrcx_data
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
+from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 0)
+VERSION = (1, 0, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
@@ -201,39 +202,6 @@ def autostart(enabled):
                 pass
 
 
-STYLE = """
-QWidget { color: #f2f3ff; font: 14px 'Segoe UI'; }
-QMainWindow, QWidget#surface, QWidget#page { background: #11111c; }
-QWidget#rail { background: #171727; border-right: 1px solid #292941; }
-QFrame#panel { background: #1c1b2d; border: 1px solid #32314b; border-radius: 14px; }
-QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #3c2b65,stop:1 #222847);
-              border: 1px solid #514377; border-radius: 18px; }
-QLabel#title { font-size: 35px; font-weight: 700; }
-QLabel#heading { font-size: 19px; font-weight: 650; }
-QLabel#metric { color: #c8b5ff; font-size: 29px; font-weight: 700; }
-QLabel#muted { color: #b2afc6; }
-QLabel#brand { color: #d1bdff; font-size: 22px; font-weight: 750; }
-QPushButton { background: #302c47; border: 1px solid #403857; border-radius: 8px;
-              padding: 8px 13px; text-align: center; }
-QPushButton:hover { background: #40385d; }
-QPushButton:checked { color: #f8f0ff; background: #514074; border-color: #7866a8; }
-QPushButton#accent { color: #191328; background: #c8b5ff; font-weight: 700; }
-QPushButton#accent:hover { background: #ded0ff; }
-QPushButton#nav { text-align: left; padding: 12px 15px; }
-QLineEdit,QComboBox { background: #161622; border: 1px solid #3b3855; border-radius: 7px;
-                      min-height: 25px; padding: 6px 10px; selection-background-color: #7058a5; }
-QComboBox QAbstractItemView, QMenu { background: #252239; color: #f2f3ff; selection-background-color: #514074; }
-QTableWidget { background: #1c1b2d; alternate-background-color: #222136; border: none;
-               gridline-color: #302e45; selection-background-color: #4d416b; }
-QHeaderView::section { background: #29273e; border: none; padding: 8px; color: #c5bbdc; }
-QScrollArea { border: none; background: transparent; }
-QScrollBar:vertical { background: #1b1a2b; width: 10px; }
-QScrollBar::handle:vertical { background: #51466c; min-height: 30px; border-radius: 4px; }
-QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height: 0; }
-QToolTip { color: #fff; background: #34284c; padding: 4px; }
-"""
-
-
 def label(text, style=""):
     widget = QLabel(text)
     widget.setTextFormat(Qt.TextFormat.PlainText)
@@ -301,10 +269,15 @@ def make_table(headers, maximum):
 
 
 class ActivityBars(QWidget):
-    def __init__(self):
+    def __init__(self, theme):
         super().__init__()
         self.values = []
+        self.theme = theme
         self.setFixedHeight(60)
+
+    def set_theme(self, theme):
+        self.theme = theme
+        self.update()
 
     def set_values(self, values):
         self.values = values
@@ -321,7 +294,7 @@ class ActivityBars(QWidget):
         maximum = max(self.values) or 1
         for index, value in enumerate(self.values):
             height = 3 + value / maximum * 50
-            painter.setBrush(QColor("#ae92ff" if value else "#42385b"))
+            painter.setBrush(QColor(self.theme.emphasis if value else self.theme.chart_empty))
             painter.drawRoundedRect(QRectF(index * width, 58 - height, max(1, width - gap), height), 2, 2)
 
 
@@ -353,6 +326,8 @@ class App(QMainWindow):
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.config = {}
+        self.theme = theme_key(self.config.get("theme"))
+        apply_theme(self.qt_app, THEMES[self.theme])
         if not self.config or "--background" not in sys.argv:
             self.ensure_ui()
         self.listener = QLocalServer(self)
@@ -500,7 +475,7 @@ class App(QMainWindow):
         recap_layout.setContentsMargins(0, 0, 0, 0)
         self.recap_stats = self.metrics(recap_layout)
         activity_panel = panel(recap_layout, "Recorded activity by day")
-        self.bars = ActivityBars()
+        self.bars = ActivityBars(THEMES[self.theme])
         activity_panel.addWidget(self.bars)
         world_panel = panel(recap_layout, "Worlds from VRChat logs")
         self.recap_worlds = make_table(("World", "Visits"), 175)
@@ -544,6 +519,13 @@ class App(QMainWindow):
         self.updates.setChecked(self.config.get("updates", True))
         behavior.addWidget(self.startup)
         behavior.addWidget(self.updates)
+        appearance = panel(content, "Appearance")
+        self.theme_choice = QComboBox()
+        for key, theme in THEMES.items():
+            self.theme_choice.addItem(theme.name, key)
+        self.theme_choice.setCurrentIndex(self.theme_choice.findData(self.theme))
+        self.theme_choice.currentIndexChanged.connect(self.select_theme)
+        appearance.addWidget(self.theme_choice)
         actions = QHBoxLayout()
         actions.addWidget(button("Save settings", self.save, "accent"))
         actions.addWidget(button("Check for updates", lambda: self.check_updates(True)))
@@ -555,6 +537,19 @@ class App(QMainWindow):
         content.addLayout(actions)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
+
+    def select_theme(self, *_):
+        selected = theme_key(self.theme_choice.currentData())
+        if selected == self.theme:
+            return
+        self.theme = selected
+        apply_theme(self.qt_app, THEMES[selected])
+        self.bars.set_theme(THEMES[selected])
+        if self.config:
+            try:
+                self.write_config(dict(self.config, theme=selected))
+            except OSError as error:
+                QMessageBox.warning(self, "Could not save theme", str(error))
 
     def make_lan(self):
         view, content = section("LAN sync", "Combine activity and rewinds across your PCs by pairing them or choosing a shared activity file.")
@@ -823,7 +818,7 @@ class App(QMainWindow):
             QMessageBox.warning(self, "VRCX database", "Choose VRCX.sqlite3 or clear the field.")
             return
         config = dict(self.config, logs=str(logs), vrcx=vrcx, startup=self.startup.isChecked(),
-                      updates=self.updates.isChecked())
+                      updates=self.updates.isChecked(), theme=self.theme)
         try:
             if not os.getenv("VRC_REWIND_DATA"):
                 autostart(config["startup"])
@@ -1145,7 +1140,6 @@ if __name__ == "__main__":
         try:
             qt_app = QApplication(sys.argv)
             qt_app.setQuitOnLastWindowClosed(False)
-            qt_app.setStyleSheet(STYLE)
             app = App(qt_app)
             if "--smoke-test" in sys.argv:
                 QTimer.singleShot(1200, app.quit)

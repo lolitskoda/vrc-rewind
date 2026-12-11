@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication
 
 import app
@@ -98,3 +99,39 @@ class DashboardTests(unittest.TestCase):
                 finally:
                     window.quit()
                     window.deleteLater()
+
+    def test_themes_apply_and_persist_without_changing_sync_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = root / "settings.json"
+            original = {
+                "logs": str(root), "updates": False, "startup": False,
+                "lan": {"mode": "file", "file": str(root / "history.rewind-sync")},
+            }
+            settings.write_text(json.dumps(original), encoding="utf-8")
+            with (
+                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=root / "rewinds"),
+                patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+                patch("app.LanSync") as engine,
+            ):
+                window = app.App(self.qt)
+                try:
+                    self.assertEqual(window.theme, "purple")
+                    self.assertEqual(json.loads(settings.read_text()), original)
+                    for key, theme in app.THEMES.items():
+                        window.theme_choice.setCurrentIndex(window.theme_choice.findData(key))
+                        self.assertEqual(self.qt.palette().color(QPalette.ColorRole.Window).name(), theme.surface)
+                        self.assertEqual(window.bars.theme, theme)
+                        if key != "purple":
+                            self.assertEqual(json.loads(settings.read_text()), dict(original, theme=key))
+                    engine.return_value.configure.assert_called_once_with(original["lan"])
+                finally:
+                    window.quit()
+                    window.deleteLater()
+                reopened = app.App(self.qt)
+                try:
+                    self.assertEqual(reopened.theme, "blinding")
+                    self.assertEqual(reopened.theme_choice.currentData(), "blinding")
+                finally:
+                    reopened.quit()
+                    reopened.deleteLater()

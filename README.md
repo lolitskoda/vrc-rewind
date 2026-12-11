@@ -7,6 +7,8 @@ VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard fro
 3. For historical rewinds, select `VRCX.sqlite3`. The usual location is `%APPDATA%\VRCX`. Leave the field blank to use live activity alone.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
 
+Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. Themes change the desktop dashboard. Exported HTML reports keep their own styling.
+
 Live collection starts with the logs still on disk and remembers its position as VRChat adds new lines. The Rewinds tab creates weekly, monthly, and yearly reports from the available activity. Select a period and choose **Open HTML report**, or use **Generate rewind** to scan again and build a report for an empty period. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
 Live activity and VRCX summaries are displayed separately so overlapping data stays distinguishable. The reports show activity totals, top worlds by visits, and game-log counts where the VRCX database has them.
