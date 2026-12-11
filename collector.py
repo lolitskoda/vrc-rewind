@@ -1,6 +1,9 @@
 import os
+import hashlib
+import json
 import re
 import sqlite3
+import uuid
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -51,8 +54,36 @@ def open_store(path):
             PRIMARY KEY (file, offset)
         );
         CREATE INDEX IF NOT EXISTS events_stamp ON events(stamp);
+        CREATE TABLE IF NOT EXISTS shared_events (
+            seq INTEGER PRIMARY KEY, identity TEXT UNIQUE NOT NULL, stream TEXT NOT NULL,
+            offset INTEGER NOT NULL, stamp TEXT NOT NULL, kind TEXT NOT NULL,
+            key TEXT NOT NULL, label TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS shared_stream ON shared_events(stream, offset, stamp);
+        CREATE TABLE IF NOT EXISTS sync_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
     """)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO sync_state VALUES ('database_id', ?)", (uuid.uuid4().hex,))
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='backfilled'").fetchone():
+            rows = db.execute("SELECT file, offset, stamp, kind, key, label FROM events")
+            for file, offset, stamp, kind, key, label in rows:
+                merge_event(db, share_record(file, offset, (stamp, kind, key, label)))
+            db.execute("INSERT INTO sync_state VALUES ('backfilled', '1')")
     return db
+
+
+def share_record(file, offset, event):
+    stamp, kind, key, label = event
+    filename = Path(file.rsplit("|", 1)[0]).name.casefold()
+    stream = hashlib.sha256(filename.encode()).hexdigest()
+    return stream, offset, stamp, kind, key[:512], label[:1024]
+
+
+def merge_event(db, record):
+    identity = hashlib.sha256(json.dumps(list(record), ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+    db.execute("INSERT INTO shared_events(identity,stream,offset,stamp,kind,key,label) VALUES (?,?,?,?,?,?,?) "
+               "ON CONFLICT(identity) DO NOTHING", (identity, *record))
 
 
 def collect(db, folder):
@@ -77,6 +108,7 @@ def collect(db, folder):
                     event = parse(line.decode("utf-8-sig", errors="replace"))
                     if event:
                         db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?)", (identity, start, *event))
+                        merge_event(db, share_record(identity, start, event))
                 if last is None or offset != last[0]:
                     db.execute("INSERT OR REPLACE INTO progress VALUES (?,?)", (identity, offset))
         except (PermissionError, FileNotFoundError):
@@ -93,7 +125,7 @@ def period_starts(day):
 
 
 def live_data(db, include_recaps=False):
-    events = db.execute("SELECT file, stamp, kind, key, label FROM events ORDER BY file, offset")
+    events = db.execute("SELECT stream, stamp, kind, key, label FROM shared_events ORDER BY stream, offset, stamp")
     rows = defaultdict(list)
     for file, stamp, kind, key, label in events:
         rows[file].append((stamp, kind, key, label))

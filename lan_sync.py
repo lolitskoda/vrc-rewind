@@ -1,0 +1,270 @@
+import base64
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from collector import merge_event
+
+PORT = 47842
+PAGE = 100
+MAX_BODY = 1024 * 1024
+PATH = "/rewind-sync/v1"
+REQUEST = b"VRCRewind LAN request v1"
+RESPONSE = b"VRCRewind LAN response v1"
+HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX32 = re.compile(r"[0-9a-f]{32}")
+LAN_RANGES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                          "169.254.0.0/16", "127.0.0.0/8")))
+KINDS = {"visit", "next-name", "name", "self", "joined", "left", "exit"}
+
+
+def is_lan(address):
+    try:
+        resolved = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError:
+        return False
+    return any(resolved in network for network in LAN_RANGES)
+
+
+def local_addresses():
+    try:
+        addresses = {entry[4][0] for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        return []
+    return sorted(address for address in addresses if is_lan(address) and not address.startswith("127."))
+
+
+def make_code(address, secret):
+    if len(secret) != 32 or not is_lan(address):
+        raise ValueError("Choose a private IPv4 address on this computer.")
+    raw = ipaddress.IPv4Address(address).packed + secret
+    return "RW1-" + base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def read_code(code):
+    match = re.fullmatch(r"RW1-([a-zA-Z0-9_-]{48})", code.strip())
+    if not match:
+        raise ValueError("Paste the complete pairing code from the host.")
+    raw = base64.urlsafe_b64decode(match[1])
+    address = str(ipaddress.IPv4Address(raw[:4]))
+    if not is_lan(address):
+        raise ValueError("The host address must be on a private local network.")
+    return address, raw[4:]
+
+
+def encode(cipher, context, data):
+    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
+    nonce = os.urandom(12)
+    return nonce + cipher.encrypt(nonce, raw, context)
+
+
+def decode(cipher, context, envelope):
+    value = json.loads(cipher.decrypt(envelope[:12], envelope[12:], context))
+    if not isinstance(value, dict):
+        raise ValueError("Invalid sync message.")
+    return value
+
+
+def cursor(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError("Invalid sync cursor.")
+    return value
+
+
+def validate_events(events):
+    if not isinstance(events, list) or len(events) > PAGE:
+        raise ValueError("Invalid sync batch.")
+    for record in events:
+        if not isinstance(record, list) or len(record) != 6:
+            raise ValueError("Invalid activity record.")
+        stream, offset, stamp, kind, key, label = record
+        cursor(offset)
+        if (not isinstance(stream, str) or not HEX64.fullmatch(stream)
+                or not isinstance(stamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", stamp)
+                or not isinstance(kind, str) or kind not in KINDS or not isinstance(key, str) or len(key) > 512
+                or not isinstance(label, str) or len(label) > 1024):
+            raise ValueError("Invalid activity record.")
+        if not 2 <= datetime.fromisoformat(stamp).year <= 9998:
+            raise ValueError("Invalid activity date.")
+        key.encode("utf-8")
+        label.encode("utf-8")
+    return events
+
+
+def read_page(db, after):
+    rows = db.execute("SELECT seq,stream,offset,stamp,kind,key,label FROM shared_events "
+                      "WHERE seq>? ORDER BY seq LIMIT ?", (after, PAGE)).fetchall()
+    return (rows[-1][0] if rows else after), [list(row[1:]) for row in rows]
+
+
+def database_id(db):
+    return db.execute("SELECT value FROM sync_state WHERE name='database_id'").fetchone()[0]
+
+
+def respond(db, message):
+    events = validate_events(message["events"])
+    known = message["database"]
+    after = cursor(message["after"])
+    identity = database_id(db)
+    with db:
+        for record in events:
+            merge_event(db, record)
+    next_cursor, outgoing = read_page(db, after if known == identity else 0)
+    return {"database": identity, "next": next_cursor, "events": outgoing}
+
+
+class LanHost(HTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, address, secret, database, port=PORT):
+        self.cipher = AESGCM(secret)
+        self.database = database
+        self.exchanges = 0
+        super().__init__((address, port), LanHandler)
+        self.timeout = 0.35
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(4)
+        return connection, address
+
+    def handle_error(self, request, client_address):
+        # A dropped connection must not expose activity or credentials in logs.
+        return
+
+
+class LanHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != PATH or not is_lan(self.client_address[0]):
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 28 <= length <= MAX_BODY:
+                self.send_error(413)
+                return
+            envelope = self.rfile.read(length)
+            message = decode(self.server.cipher, REQUEST, envelope)
+            with closing(sqlite3.connect(self.server.database, timeout=4)) as db:
+                reply = respond(db, message)
+            payload = encode(self.server.cipher, RESPONSE + envelope[:12], reply)
+        except InvalidTag:
+            self.send_error(403)
+            return
+        except (KeyError, ValueError, RecursionError):
+            self.send_error(400)
+            return
+        except (sqlite3.Error, OSError, TypeError):
+            self.send_error(503)
+            return
+        self.server.exchanges += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format, *args):
+        return
+
+
+def exchange(db, address, secret, port=PORT):
+    state_key = "peer:" + hashlib.sha256(address.encode() + secret + str(port).encode()).hexdigest()
+    row = db.execute("SELECT value FROM sync_state WHERE name=?", (state_key,)).fetchone()
+    known, sent, received = json.loads(row[0]) if row else ("", 0, 0)
+    upload_cursor, events = read_page(db, sent)
+    cipher = AESGCM(secret)
+    payload = encode(cipher, REQUEST, {"database": known, "after": received, "events": events})
+    connection = http.client.HTTPConnection(address, port, timeout=5)
+    with closing(connection):
+        connection.request("POST", PATH, body=payload, headers={"Content-Type": "application/octet-stream"})
+        response = connection.getresponse()
+        if response.status == 403:
+            raise PermissionError("The pairing code was rejected. Copy a new code from the host.")
+        if response.status != 200:
+            raise OSError(f"The host returned HTTP {response.status}.")
+        raw = response.read(MAX_BODY + 1)
+        if len(raw) > MAX_BODY:
+            raise ValueError("Sync response exceeded its size limit.")
+    reply = decode(cipher, RESPONSE + payload[:12], raw)
+    identity = reply["database"]
+    if not isinstance(identity, str) or not HEX32.fullmatch(identity):
+        raise ValueError("Invalid host identity.")
+    after = cursor(reply["next"])
+    incoming = validate_events(reply["events"])
+    # Reset the upload cursor if the host started a new activity database.
+    if known and identity != known:
+        upload_cursor = 0
+    with db:
+        for record in incoming:
+            merge_event(db, record)
+        db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
+                   (state_key, json.dumps([identity, upload_cursor, after])))
+    return len(incoming) == PAGE or len(events) == PAGE or (bool(known) and identity != known)
+
+
+class LanSync:
+    def __init__(self, database, publish):
+        self.database = database
+        self.publish = publish
+        self.configuration = {}
+        self.changed = threading.Event()
+        self.stop = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def configure(self, configuration):
+        self.configuration = configuration
+        self.changed.set()
+
+    def close(self):
+        self.stop.set()
+        self.changed.set()
+
+    def run(self):
+        while not self.stop.is_set():
+            self.changed.clear()
+            configuration = self.configuration
+            mode = configuration.get("mode")
+            try:
+                if mode == "host":
+                    self.host(configuration)
+                elif mode == "join":
+                    address, secret = read_code(configuration["code"])
+                    with closing(sqlite3.connect(self.database, timeout=4)) as db:
+                        for _ in range(8):
+                            if self.stop.is_set() or self.changed.is_set() or not exchange(db, address, secret):
+                                break
+                    self.publish(f"Synced with {address}")
+                else:
+                    self.publish("LAN sync is off")
+            except PermissionError as error:
+                self.publish(str(error))
+            except (OSError, sqlite3.Error, ValueError, KeyError, InvalidTag, http.client.HTTPException) as error:
+                message = "Could not start sharing" if mode == "host" else "Could not sync with the host"
+                self.publish(f"{message}. {error}")
+            self.changed.wait(8)
+
+    def host(self, configuration):
+        address = configuration["address"]
+        if address not in local_addresses():
+            raise ValueError("This computer’s LAN address changed. Choose its current address in Settings.")
+        with LanHost(address, bytes.fromhex(configuration["secret"]), self.database) as server:
+            self.publish(f"Sharing on {address} · waiting for paired devices")
+            previous = server.exchanges
+            while not self.stop.is_set() and not self.changed.is_set():
+                server.handle_request()
+                if server.exchanges != previous:
+                    previous = server.exchanges
+                    self.publish(f"Sharing on {address} · paired device synced")

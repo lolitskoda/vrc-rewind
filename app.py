@@ -33,9 +33,10 @@ from PySide6.QtWidgets import (
 from PIL import Image, ImageDraw
 
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
+from lan_sync import PORT, LanSync, local_addresses, make_code, read_code
 from report import activity_bins, save_report
 
-VERSION = (0, 3, 2)
+VERSION = (0, 4, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
@@ -337,6 +338,7 @@ class App(QMainWindow):
         menu.addAction("Open dashboard", lambda: self.show_page(0, True))
         menu.addAction("Rewinds", lambda: self.show_page(1, True))
         menu.addAction("Settings", lambda: self.show_page(2, True))
+        menu.addAction("LAN sync", lambda: self.show_page(3, True))
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
@@ -353,6 +355,8 @@ class App(QMainWindow):
         if not self.config or "--background" not in sys.argv:
             self.show()
         threading.Thread(target=self.worker, daemon=True).start()
+        self.sync = LanSync(DATA / "activity.sqlite3", lambda status: self.queue.put(("lan-status", status)))
+        self.sync.configure(self.config.get("lan", {}))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.pump)
         self.timer.start(200)
@@ -377,14 +381,14 @@ class App(QMainWindow):
         navigation.addSpacing(22)
         self.navigation = []
         nav_group = QButtonGroup(self)
-        for index, title in enumerate(("Live activity", "Rewinds", "Settings")):
+        for index, title in enumerate(("Live activity", "Rewinds", "Settings", "LAN sync")):
             item = button(title, lambda checked=False, page=index: self.show_page(page), "nav")
             item.setCheckable(True)
             nav_group.addButton(item)
             navigation.addWidget(item)
             self.navigation.append(item)
         navigation.addStretch()
-        privacy = label("Activity stays\non this PC", "muted")
+        privacy = label("Local storage\nOptional LAN sync", "muted")
         navigation.addWidget(privacy)
         self.pages = QStackedWidget()
         layout.addWidget(rail)
@@ -392,6 +396,7 @@ class App(QMainWindow):
         self.make_live()
         self.make_recaps()
         self.make_settings()
+        self.make_lan()
         self.show_page(0)
 
     def make_live(self):
@@ -513,9 +518,124 @@ class App(QMainWindow):
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
 
+    def make_lan(self):
+        view, content = section("LAN sync", "Pair your PCs to combine recorded VRChat activity and rewinds over your local network.")
+        connection = panel(content, "Connection")
+        self.lan_status = label("LAN sync is off", "muted")
+        self.lan_status.setWordWrap(True)
+        connection.addWidget(self.lan_status)
+        self.lan_mode = QComboBox()
+        self.lan_mode.addItem("Off", "off")
+        self.lan_mode.addItem("Share from this PC", "host")
+        self.lan_mode.addItem("Join another PC", "join")
+        connection.addWidget(self.lan_mode)
+        lan = self.config.get("lan", {})
+        self.lan_mode.setCurrentIndex(max(0, self.lan_mode.findData(lan.get("mode", "off"))))
+        self.host_box = QWidget()
+        host = QVBoxLayout(self.host_box)
+        host.setContentsMargins(0, 4, 0, 0)
+        host.addWidget(label("This PC’s LAN address", "muted"))
+        self.lan_address = QComboBox()
+        host.addWidget(self.lan_address)
+        host.addWidget(label("Pairing code", "muted"))
+        self.host_code = QLineEdit()
+        self.host_code.setReadOnly(True)
+        self.host_code.setEchoMode(QLineEdit.EchoMode.Password)
+        self.host_code.setPlaceholderText("Save LAN settings to create a code")
+        host_actions = QHBoxLayout()
+        host_actions.addWidget(self.host_code, 1)
+        self.copy_code = button("Copy code", lambda: self.qt_app.clipboard().setText(self.host_code.text()))
+        host_actions.addWidget(self.copy_code)
+        self.reset_code = button("Reset code", self.reset_pairing)
+        host_actions.addWidget(self.reset_code)
+        host.addLayout(host_actions)
+        host_info = label(f"Keep this PC online to sync. If Windows Firewall asks, allow access on Private networks "
+                          f"(TCP port {PORT}). Anyone with the pairing code can join.", "muted")
+        host_info.setWordWrap(True)
+        host.addWidget(host_info)
+        connection.addWidget(self.host_box)
+        self.join_box = QWidget()
+        joined = QVBoxLayout(self.join_box)
+        joined.setContentsMargins(0, 4, 0, 0)
+        joined.addWidget(label("Pairing code from the host PC", "muted"))
+        self.join_code = QLineEdit(lan.get("code", ""))
+        self.join_code.setEchoMode(QLineEdit.EchoMode.Password)
+        self.join_code.setPlaceholderText("Paste the code copied on the host")
+        joined.addWidget(self.join_code)
+        connection.addWidget(self.join_box)
+        connection.addWidget(button("Save LAN settings", self.save_lan, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
+        local_data = panel(content, "What gets shared")
+        description = label("Paired devices exchange encrypted world visits and player activity. Each PC keeps a local "
+                            "copy and uses it to rebuild reports. Raw VRChat log files, VRCX databases, account data, "
+                            "and settings stay on their original PC.", "muted")
+        description.setWordWrap(True)
+        local_data.addWidget(description)
+        content.addStretch()
+        self.pages.addWidget(scroll_view(view))
+        self.lan_mode.currentIndexChanged.connect(self.show_lan_controls)
+        self.lan_address.currentIndexChanged.connect(self.show_lan_controls)
+        self.refresh_addresses()
+
+    def refresh_addresses(self):
+        saved = self.lan_address.currentText() or self.config.get("lan", {}).get("address", "")
+        self.lan_address.blockSignals(True)
+        self.lan_address.clear()
+        self.lan_address.addItems(local_addresses())
+        if (index := self.lan_address.findText(saved)) >= 0:
+            self.lan_address.setCurrentIndex(index)
+        self.lan_address.blockSignals(False)
+        self.show_lan_controls()
+
+    def show_lan_controls(self, *_):
+        mode = self.lan_mode.currentData()
+        self.host_box.setVisible(mode == "host")
+        self.join_box.setVisible(mode == "join")
+        lan = self.config.get("lan", {})
+        address = self.lan_address.currentText()
+        ready = lan.get("mode") == "host" and lan.get("address") == address and bool(lan.get("secret"))
+        self.host_code.setText(make_code(address, bytes.fromhex(lan["secret"])) if ready else "")
+        self.copy_code.setEnabled(ready)
+        self.reset_code.setEnabled(ready)
+
+    def save_lan(self):
+        if not self.config:
+            QMessageBox.information(self, "LAN sync", "Save your data sources in Settings first.")
+            self.show_page(2)
+            return
+        lan = dict(self.config.get("lan", {}), mode=self.lan_mode.currentData())
+        try:
+            if lan["mode"] == "host":
+                address = self.lan_address.currentText()
+                if not address:
+                    raise ValueError("Connect this PC to a private IPv4 network, then reopen LAN sync.")
+                lan.update(address=address, secret=lan.get("secret") or os.urandom(32).hex())
+            elif lan["mode"] == "join":
+                code = self.join_code.text().strip()
+                read_code(code)
+                lan["code"] = code
+            self.apply_lan(lan)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Could not save LAN settings", str(error))
+
+    def apply_lan(self, lan):
+        self.write_config(dict(self.config, lan=lan))
+        self.sync.configure(lan)
+        self.show_lan_controls()
+
+    def reset_pairing(self):
+        response = QMessageBox.question(self, "Reset pairing code",
+            "Other PCs will need the new code to sync with this host. Their saved activity will remain available.")
+        if response == QMessageBox.StandardButton.Yes:
+            try:
+                self.apply_lan(dict(self.config["lan"], secret=os.urandom(32).hex()))
+            except OSError as error:
+                QMessageBox.warning(self, "Could not reset pairing", str(error))
+
     def show_page(self, index, reveal=False):
         self.pages.setCurrentIndex(index)
         self.navigation[index].setChecked(True)
+        if index == 3:
+            self.refresh_addresses()
         if reveal:
             self.showNormal()
             self.raise_()
@@ -595,6 +715,7 @@ class App(QMainWindow):
     def quit(self):
         self.stop.set()
         self.changed.set()
+        self.sync.close()
         self.tray.hide()
         self.qt_app.quit()
 
@@ -645,6 +766,7 @@ class App(QMainWindow):
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
                 summary, recaps = live_data(db, include_recaps=True)
+                last_event = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
                 while not self.stop.is_set():
                     config = self.config
                     if config:
@@ -661,10 +783,11 @@ class App(QMainWindow):
                                 archive_error = "VRCX could not be read. Check the database in Settings."
                             last_config, archive_at = config, time.monotonic() + 60
                         try:
-                            before = db.total_changes
                             count = collect(db, Path(config["logs"]))
-                            if rebuild or db.total_changes != before:
+                            newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
+                            if rebuild or newest != last_event:
                                 summary, recaps = live_data(db, include_recaps=True)
+                                last_event = newest
                             for key in recaps.keys() | archive.keys():
                                 data = recaps.get(key), archive.get(key)
                                 if published.get(key) != data:
@@ -775,6 +898,8 @@ class App(QMainWindow):
                     self.refresh_dates()
             elif action == "status":
                 self.status.setText(value)
+            elif action == "lan-status":
+                self.lan_status.setText(value)
             elif action == "update":
                 self.tray.setToolTip(f"VRC Rewind — {value} available")
                 self.update_label.setText(f"Download {value} on GitHub")
