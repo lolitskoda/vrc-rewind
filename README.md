@@ -31,7 +31,7 @@ Weekly, Monthly, and Yearly use the same responsive card layout. Use the section
 
 Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves event records in its local activity database. Matching events from different sources within five seconds are treated as one observation when the IDs or names match and any known instance IDs agree. Other sessions and source-only events remain available. A match can fill in a missing world or player name. Older summaries remain available where the original event history cannot be reimported.
 
-People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. Your avatar ranking uses recorded switches by the local player. Mute, unmute, and download totals require explicit events in the available data. Download bytes reflect reported completed transfers, and historical files may lack those entries.
+People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Mute and unmute counts use VRChat logs. Download bytes reflect reported completed transfers, and historical files may lack those entries.
 
 | Companion | Default file or import |
 | --- | --- |

@@ -87,6 +87,14 @@ def open_store(path):
             stream TEXT NOT NULL, offset INTEGER NOT NULL, instance TEXT NOT NULL,
             PRIMARY KEY(stream, offset)
         );
+        CREATE TABLE IF NOT EXISTS avatar_lifetime (
+            source TEXT NOT NULL, account TEXT NOT NULL, avatar TEXT NOT NULL, name TEXT NOT NULL,
+            milliseconds INTEGER NOT NULL, PRIMARY KEY(source, account, avatar)
+        );
+        CREATE TABLE IF NOT EXISTS avatar_wear (
+            source TEXT NOT NULL, account TEXT NOT NULL, avatar TEXT NOT NULL, name TEXT NOT NULL,
+            started REAL NOT NULL, ended REAL NOT NULL, PRIMARY KEY(source, account, avatar, started, ended)
+        );
     """)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -95,6 +103,9 @@ def open_store(path):
             db.execute("DELETE FROM progress")
             db.execute("DELETE FROM history_imports")
             db.execute("INSERT INTO sync_state VALUES ('rewind_events_v1', '1')")
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='avatar_history_v1'").fetchone():
+            db.execute("DELETE FROM history_imports WHERE source IN ('vrcx','vrcx0','vrcs')")
+            db.execute("INSERT INTO sync_state VALUES ('avatar_history_v1', '1')")
         if not db.execute("SELECT 1 FROM sync_state WHERE name='backfilled'").fetchone():
             rows = db.execute("SELECT file, offset, stamp, kind, key, label FROM events")
             for file, offset, stamp, kind, key, label in rows:

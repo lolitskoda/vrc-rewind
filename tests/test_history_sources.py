@@ -103,6 +103,30 @@ class HistorySourcesTests(unittest.TestCase):
             automatic = combined_history(db, [])[key]["combined"]
             self.assertEqual(automatic["people"], [("Friend", 1)])
 
+    def test_avatar_history_resolves_cached_names_and_keeps_lifetime_separate_from_wear(self):
+        vrcx = self.create("VRCX.sqlite3", """
+            CREATE TABLE cache_avatar(id TEXT, name TEXT);
+            INSERT INTO cache_avatar VALUES ('avtr_fox', 'Fox');
+            CREATE TABLE usrtest_avatar_history(avatar_id TEXT, created_at TEXT, time INTEGER);
+            INSERT INTO usrtest_avatar_history VALUES ('avtr_fox', '2026-11-12T18:00:00Z', 7200000);
+        """)
+        start = datetime(2026, 11, 30, 23, 30).astimezone().isoformat()
+        end = datetime(2026, 12, 1, 0, 30).astimezone().isoformat()
+        vrcx0 = self.create("VRCX-0.sqlite3", f"""
+            CREATE TABLE usrtest_avatar_history(avatar_id TEXT, created_at TEXT, time INTEGER);
+            INSERT INTO usrtest_avatar_history VALUES ('avtr_fox', '{start}', 3600000);
+            CREATE TABLE usrtest_avatar_wear_log(avatar_id TEXT, started_at TEXT, ended_at TEXT);
+            INSERT INTO usrtest_avatar_wear_log VALUES ('avtr_fox', '{start}', '{end}');
+        """)
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            self.assertFalse(import_history(db, {"vrcx": vrcx, "vrcx0": vrcx0}, 1))
+            data = combined_history(db, [])
+            for stamp in ("2026-11-01", "2026-12-01"):
+                summary = data[("Monthly", stamp)]["combined"]
+                self.assertEqual(summary["avatar_wear"], [("Fox", 1800000)])
+                self.assertEqual(summary["avatar_lifetime"], [("Fox", 7200000)])
+                self.assertEqual(summary["own_avatars"], [])
+
     def test_vrcx_variants_share_the_game_log_schema(self):
         path = self.create("history.sqlite3", """
             CREATE TABLE gamelog_location(created_at, world_name, owner_id);

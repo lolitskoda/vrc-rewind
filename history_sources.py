@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from recap_schedule import recap_periods
+from avatar_history import SOURCES as AVATAR_SOURCES, avatar_rankings, read_avatar_history
+from recap_schedule import period_starts, recap_periods
 
 
 @dataclass(frozen=True)
@@ -186,13 +187,28 @@ def import_history(db, paths, now, *, force=False):
         try:
             exists = path.is_file()
             found |= exists
-            events = read_events(key, path) if exists else []
+            lifetime, wear = [], []
+            if exists and key in AVATAR_SOURCES:
+                with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as source:
+                    source.execute("PRAGMA trusted_schema=OFF")
+                    lifetime, wear = read_avatar_history(source)
+            try:
+                events = read_events(key, path) if exists else []
+            except ValueError:
+                if not (lifetime or wear):
+                    raise
+                events = []
         except (OSError, sqlite3.Error, ValueError):
             events = []
+            lifetime, wear = [], []
             errors.append(f"Could not import {HISTORY_SOURCES[key].name} history.")
         with db:
             db.executemany("INSERT OR IGNORE INTO rewind_events VALUES (?,?,?,?,?,?,?)",
                            ((key, *event) for event in events))
+            db.executemany("INSERT OR REPLACE INTO avatar_lifetime VALUES (?,?,?,?,?)",
+                           ((key, *avatar) for avatar in lifetime))
+            db.executemany("INSERT OR REPLACE INTO avatar_wear VALUES (?,?,?,?,?,?)",
+                           ((key, *avatar) for avatar in wear))
             db.execute("INSERT OR REPLACE INTO history_imports VALUES (?, ?, ?)", (key, str(path), now))
     if force and not found and not errors:
         return "No companion databases found. Check the paths in Settings."
@@ -255,8 +271,6 @@ def read_events(key, path):
                         kind = "left"
                     elif raw_kind == "avatar" and isinstance(data, str):
                         kind, name, location = "avatar-switch", data, name
-                    elif raw_kind in {"muted", "unmuted"}:
-                        kind = raw_kind
                     elif spec.label == "Video events" or raw_kind == "video":
                         kind = "Video events"
                         entity = entity or str(data or "")
@@ -342,6 +356,8 @@ def combined_history(db, live_events, own_display_name=""):
     for event in distinct_events(observations):
         day = event["stamp"][:10]
         kind, label = event["kind"], event["label"]
+        if kind in {"muted", "unmuted"} and not any(source.startswith("log:") for source in event["sources"]):
+            continue
         if kind in {"joined", "left"} and (label.strip().casefold() in self_names or event["identity"] in self_ids):
             continue
         counts, worlds = actual.setdefault(day, (Counter(), Counter()))
@@ -372,10 +388,22 @@ def combined_history(db, live_events, own_display_name=""):
             for target, values in zip((people, avatars, own_avatars, downloads), extras[day]):
                 target.update(values)
             details[day] = dict(counts)
-    return {
+    lifetime, worn = avatar_rankings(db, self_ids)
+    result = {
         key: {"combined": {"counts": {**counts, "Active days": len(calendar)},
                             "worlds": worlds.most_common(20), "calendar": calendar, "people": people.most_common(10),
                             "avatars": avatars.most_common(10), "own_avatars": own_avatars.most_common(10),
                             "downloads": dict(downloads), "days": details}}
         for key, (counts, worlds, calendar, people, avatars, own_avatars, downloads, details) in periods.items()
     }
+    keys = worn.keys() | result.keys()
+    if lifetime and not keys:
+        keys = set(period_starts(date.today()).items())
+    for key in keys:
+        if key not in result:
+            result[key] = {"combined": {"counts": {}, "worlds": [], "calendar": {}, "people": [],
+                                        "avatars": [], "own_avatars": [], "downloads": {}, "days": {}}}
+        summary = result[key]
+        summary["combined"]["avatar_lifetime"] = lifetime
+        summary["combined"]["avatar_wear"] = worn.get(key, [])
+    return result

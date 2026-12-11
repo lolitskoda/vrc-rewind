@@ -35,6 +35,15 @@ def ranked_table(rows, heading, count_label):
     return f'<table width="100%"><tr><th>{heading}</th><th>{count_label}</th></tr>{body}</table>'
 
 
+def avatar_time_table(rows, heading):
+    cells = []
+    for name, milliseconds in rows:
+        hours, minutes = divmod(milliseconds // 60000, 60)
+        duration = f"{hours:,}h {minutes:02d}m" if hours else f"{minutes}m" if minutes else "<1m"
+        cells.append(f"<tr><td>{escape(name)}</td><td>{escape(duration)}</td></tr>")
+    return f'<table width="100%"><tr><th>{heading}</th><th>Time worn</th></tr>{"".join(cells)}</table>'
+
+
 def activity_chart(bins):
     peak = max((count for _, count in bins), default=0)
     if not peak:
@@ -74,8 +83,14 @@ def combined_sections(period, stamp, summary):
         highlights.append(("Most visited world", summary["worlds"][0][0]))
     if people:
         highlights.append(("Most-seen person", people[0][0]))
-    if summary["own_avatars"]:
+    wear = summary.get("avatar_wear", ())
+    lifetime = summary.get("avatar_lifetime", ())
+    if wear:
+        highlights.append(("Most-worn avatar this period", wear[0][0]))
+    elif summary["own_avatars"]:
         highlights.append(("Your most-used recorded avatar", summary["own_avatars"][0][0]))
+    elif lifetime:
+        highlights.append(("Most-worn avatar in lifetime history", lifetime[0][0]))
     highlights_html = "".join(f"<p><b>{escape(label)}</b><br>{escape(name)}</p>" for label, name in highlights)
     sections = {"highlights": ("Highlights", (), highlights_html)}
     bins = activity_bins(period, date.fromisoformat(stamp), calendar)
@@ -91,7 +106,11 @@ def combined_sections(period, stamp, summary):
     sections["people"] = ("People", (), ranked_table(people, "Most seen", "Encounters") if people
                           else "<p>No named player encounters were recorded.</p>")
     own = summary["own_avatars"]
-    avatar_table = ranked_table(own, "Your avatar", "Switches") if own else ""
+    avatar_table = avatar_time_table(wear, "This period") if wear else ""
+    if lifetime:
+        avatar_table += avatar_time_table(lifetime, "Lifetime history")
+    if own:
+        avatar_table += ranked_table(own, "Your avatar", "Recorded switches")
     if avatars:
         avatar_table += ranked_table(avatars, "Avatar seen", "Switches")
     sections["avatars"] = ("Avatars", (), avatar_table or "<p>No avatar switches were recorded.</p>")
