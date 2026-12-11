@@ -84,6 +84,25 @@ class HistorySourcesTests(unittest.TestCase):
             self.assertEqual((report["counts"]["Mutes"], report["counts"]["Unmutes"]), (1, 1))
             self.assertEqual(report["downloads"], {"avatar-download": 1048576, "world-download": 524288})
 
+    def test_people_ranking_excludes_the_local_player_and_their_old_name(self):
+        path = self.create("VRCX.sqlite3", """
+            CREATE TABLE gamelog_join_leave(created_at, type, display_name, user_id);
+            INSERT INTO gamelog_join_leave VALUES
+                ('2026-11-12T18:00:00Z', 'OnPlayerJoined', 'Current Name', 'usr_self'),
+                ('2026-11-12T19:00:00Z', 'OnPlayerJoined', 'Former Name', 'usr_self'),
+                ('2026-11-13T18:00:00Z', 'OnPlayerJoined', 'Current Name', 'usr_self'),
+                ('2026-11-13T18:01:00Z', 'OnPlayerJoined', 'Friend', 'usr_friend');
+        """)
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            import_history(db, {"vrcx": path}, 1)
+            key = "Monthly", "2026-11-01"
+            fallback = combined_history(db, [], " current name ")[key]["combined"]
+            self.assertEqual(fallback["people"], [("Friend", 1)])
+            db.execute("INSERT INTO shared_events(identity,stream,offset,stamp,kind,key,label) VALUES (?,?,?,?,?,?,?)",
+                       ("login", "log", 0, "2026-11-12T18:00:00", "self", "", "Current Name"))
+            automatic = combined_history(db, [])[key]["combined"]
+            self.assertEqual(automatic["people"], [("Friend", 1)])
+
     def test_vrcx_variants_share_the_game_log_schema(self):
         path = self.create("history.sqlite3", """
             CREATE TABLE gamelog_location(created_at, world_name, owner_id);

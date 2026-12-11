@@ -38,7 +38,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 1, 0)
+VERSION = (1, 1, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -548,6 +548,10 @@ class App(QMainWindow):
         logs_row.addWidget(self.logs, 1)
         logs_row.addWidget(button("Browse…", self.pick_logs))
         sources.addLayout(logs_row)
+        sources.addWidget(label("Your VRChat display name (optional)", "muted"))
+        self.own_name = QLineEdit(self.config.get("own_display_name", ""))
+        self.own_name.setPlaceholderText("Used to exclude you from Most-seen person")
+        sources.addWidget(self.own_name)
         companions = panel(content, "Companion databases")
         active = history_paths(self.config, self.history_defaults)
         self.history_fields = {}
@@ -885,7 +889,7 @@ class App(QMainWindow):
                 value = str(path)
             databases[key] = value
         config = dict(self.config, logs=str(logs), vrcx=databases["vrcx"], history_sources=databases, startup=self.startup.isChecked(),
-                      updates=self.updates.isChecked(), theme=self.theme)
+                      updates=self.updates.isChecked(), theme=self.theme, own_display_name=self.own_name.text().strip())
         try:
             if not os.getenv("VRC_REWIND_DATA"):
                 autostart(config["startup"])
@@ -908,6 +912,7 @@ class App(QMainWindow):
         scanner = LogCollector()
         archive, archive_paths, archive_check = {}, None, 0
         import_status = ""
+        own_name = None
         previous_display, last_event = None, None
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         try:
@@ -945,8 +950,10 @@ class App(QMainWindow):
                             last_event = newest
                             delay = 4
                         archive_changed = False
-                        if live_changed or check_sources or db.total_changes != before:
-                            fresh = combined_history(db, live_events)
+                        configured_name = config.get("own_display_name") or ""
+                        if live_changed or check_sources or db.total_changes != before or configured_name != own_name:
+                            own_name = configured_name
+                            fresh = combined_history(db, live_events, own_name)
                             archive_changed = fresh != archive
                             archive = fresh
                         if (live_changed or archive_changed or today != last_report_day

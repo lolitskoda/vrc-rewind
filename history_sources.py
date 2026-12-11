@@ -314,7 +314,7 @@ def distinct_events(rows):
     return events
 
 
-def combined_history(db, live_events):
+def combined_history(db, live_events, own_display_name=""):
     days = {}
     for day, payload in db.execute("""
         SELECT day, payload FROM companion_days AS old
@@ -328,14 +328,22 @@ def combined_history(db, live_events):
         worlds |= Counter(dict(value["worlds"]))
     actual = {}
     extras = defaultdict(lambda: (Counter(), Counter(), Counter(), Counter()))
-    self_names = {label.casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
+    self_names = {label.strip().casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
+    if own_display_name.strip():
+        self_names.add(own_display_name.strip().casefold())
     metrics = {"visit": "World visits", "joined": "Player events", "left": "Player events",
                "avatar-switch": "Avatar switches", "muted": "Mutes", "unmuted": "Unmutes",
                "avatar-download": "Avatar downloads", "world-download": "World downloads"}
     stored = list(db.execute("SELECT source, stamp, kind, identity, label, instance, amount FROM rewind_events"))
-    for event in distinct_events(stored + list(live_events)):
+    observations = stored + list(live_events)
+    self_ids = {identity.casefold() for _, _, kind, identity, label, _, _ in observations
+                if kind in {"joined", "left"} and identity.casefold().startswith("usr_")
+                and label.strip().casefold() in self_names}
+    for event in distinct_events(observations):
         day = event["stamp"][:10]
         kind, label = event["kind"], event["label"]
+        if kind in {"joined", "left"} and (label.strip().casefold() in self_names or event["identity"] in self_ids):
+            continue
         counts, worlds = actual.setdefault(day, (Counter(), Counter()))
         people, avatars, own_avatars, downloads = extras[day]
         counts[metrics.get(kind, kind)] += 1
@@ -345,7 +353,7 @@ def combined_history(db, live_events):
             people[label] += 1
         elif kind == "avatar-switch" and label:
             avatars[label] += 1
-            if event["context"].casefold() in self_names:
+            if event["context"].strip().casefold() in self_names:
                 own_avatars[label] += 1
         elif kind in {"avatar-download", "world-download"}:
             downloads[kind] += event["amount"]
