@@ -61,6 +61,9 @@ def open_store(path):
         );
         CREATE INDEX IF NOT EXISTS shared_stream ON shared_events(stream, offset, stamp);
         CREATE TABLE IF NOT EXISTS sync_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS file_seen (
+            journal TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY (journal, identity)
+        );
     """)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -84,6 +87,7 @@ def merge_event(db, record):
     identity = hashlib.sha256(json.dumps(list(record), ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
     db.execute("INSERT INTO shared_events(identity,stream,offset,stamp,kind,key,label) VALUES (?,?,?,?,?,?,?) "
                "ON CONFLICT(identity) DO NOTHING", (identity, *record))
+    return identity
 
 
 def collect(db, folder):

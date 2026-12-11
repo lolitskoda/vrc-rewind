@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.4.1"
 #endif
 
 [Setup]
@@ -8,9 +8,10 @@ AppName=VRC Rewind
 AppVersion={#AppVersion}
 AppPublisher=lolitskoda
 AppPublisherURL=https://github.com/lolitskoda/vrc-rewind
-DefaultDirName={localappdata}\Programs\VRC Rewind
+DefaultDirName={autopf}\VRC Rewind
 DefaultGroupName=VRC Rewind
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
 ArchitecturesAllowed=x64compatible
 DisableProgramGroupPage=yes
 OutputDir=dist
@@ -25,10 +26,10 @@ RestartApplications=no
 Source: "dist\VRCRewind.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\VRC Rewind"; Filename: "{app}\VRCRewind.exe"
+Name: "{autoprograms}\VRC Rewind"; Filename: "{app}\VRCRewind.exe"
 
 [Run]
-Filename: "{app}\VRCRewind.exe"; Description: "Open VRC Rewind"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\VRCRewind.exe"; Description: "Open VRC Rewind"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -50,12 +51,12 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and RegValueExists(HKCU, StartupKey, StartupName) then
+  if (CurStep = ssPostInstall) and (not IsAdminInstallMode) and RegValueExists(HKCU, StartupKey, StartupName) then
     RegWriteStringValue(HKCU, StartupKey, StartupName, InstalledStartupCommand);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if (CurUninstallStep = usUninstall) and IsOurStartup then
+  if (CurUninstallStep = usUninstall) and (not IsAdminInstallMode) and IsOurStartup then
     RegDeleteValue(HKCU, StartupKey, StartupName);
 end;

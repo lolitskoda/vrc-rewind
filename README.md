@@ -2,7 +2,7 @@
 
 VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard from your local VRChat logs and shows yearly summaries from an optional VRCX database.
 
-1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Setup installs for your Windows user. For a portable copy, download `VRCRewind.exe` and put it in a permanent folder.
+1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. For a portable copy, download `VRCRewind.exe` and put it in a permanent folder.
 2. Open it and confirm the VRChat log folder. The default is `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`. Browse to the folder that contains `output_log*.txt` if yours is elsewhere.
 3. For historical rewinds, select `VRCX.sqlite3`. The usual location is `%APPDATA%\VRCX`. Leave the field blank to use live activity alone.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
@@ -15,6 +15,8 @@ Activity stays on your computer by default. Rewind stores activity and settings 
 
 If you upgraded from a portable build, Rewind offers Windows Setup when no per-user installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
 
+An all-users installation shares the program and Start menu shortcut. Each Windows account keeps its own settings, startup preference, and activity database. When an all-users update is available, choose to run Windows Setup from Settings and approve it as an administrator.
+
 ## Share activity between your PCs
 
 1. Put the PCs on the same private IPv4 network and update each one to v0.4.0 or later.
@@ -24,6 +26,12 @@ If you upgraded from a portable build, Rewind offers Windows Setup when no per-u
 Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
 
 LAN sync shares recorded world visits and player activity. Raw logs, VRCX databases, VRCX-only history, account data, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
+
+### Use a shared file instead
+
+On each PC, open **LAN sync → Use a shared file**, choose the same writable `.rewind-sync` file, and save. Rewind creates it if it does not exist. Use a Windows network share, for example `\\server\shared\activity.rewind-sync`, or a common local folder for accounts on the same PC. A shared file needs no running Rewind host or pairing code. Use a share that supports Windows file locking, since cloud folders with separate copies on each PC do not coordinate concurrent writes.
+
+Rewind uses the file to exchange activity while keeping a separate local database for each account. The file relies on your Windows share and file permissions, so give access only to people who should see the recorded activity.
 
 ## Build
 

@@ -87,7 +87,7 @@ def render_report(period, stamp, live, vrcx):
 <main><header><p>{dates}</p><h1>{title}</h1>{headline}</header>
 {live_section}{vrcx_section}
 <section id="coverage"><h2>Data coverage</h2>
-<p>Counts reflect activity available in your local database, including records from paired PCs if LAN sync is active or was used before. VRChat logs and VRCX history may overlap and appear separately.</p>
+<p>Counts reflect activity available in your local database, including any records synced from other PCs. VRChat logs and VRCX history may overlap and appear separately.</p>
 <p>This file works offline and contains no remote assets.</p></section></main></div></body></html>"""
 
 

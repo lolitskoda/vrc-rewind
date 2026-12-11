@@ -33,10 +33,10 @@ from PySide6.QtWidgets import (
 from PIL import Image, ImageDraw
 
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
-from lan_sync import PORT, LanSync, local_addresses, make_code, read_code
+from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
 
-VERSION = (0, 4, 0)
+VERSION = (0, 4, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
@@ -81,17 +81,29 @@ exit 0
 """
 
 
+def installation_paths(root):
+    paths = set()
+    for registry_view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+        try:
+            with winreg.OpenKey(root, SETUP_KEY, 0, winreg.KEY_READ | registry_view) as key:
+                folder, _ = winreg.QueryValueEx(key, "InstallLocation")
+            if isinstance(folder, str) and folder:
+                executable = Path(folder) / "VRCRewind.exe"
+                if executable.is_file():
+                    paths.add(executable)
+        except OSError:
+            continue
+    return sorted(paths)
+
+
 def installed_executable():
-    # Inno Setup registers per-user installs, including those made with v0.3.0.
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SETUP_KEY) as key:
-            folder, _ = winreg.QueryValueEx(key, "InstallLocation")
-        if not isinstance(folder, str) or not folder:
-            return None
-        executable = Path(folder) / "VRCRewind.exe"
-        return executable if executable.is_file() else None
-    except OSError:
-        return None
+    paths = installation_paths(winreg.HKEY_CURRENT_USER) + installation_paths(winreg.HKEY_LOCAL_MACHINE)
+    running = Path(sys.executable)
+    return running if running in paths else next(iter(paths), None)
+
+
+def machine_install():
+    return Path(sys.executable) in installation_paths(winreg.HKEY_LOCAL_MACHINE)
 
 
 def release_manifest(tag=None):
@@ -316,6 +328,7 @@ class App(QMainWindow):
         self.checking = False
         self.setup_prompted = False
         self.setup_downloading = False
+        self.setup_update = None
         self.period = "Weekly"
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
@@ -509,7 +522,7 @@ class App(QMainWindow):
         actions = QHBoxLayout()
         actions.addWidget(button("Save settings", self.save, "accent"))
         actions.addWidget(button("Check for updates", lambda: self.check_updates(True)))
-        self.update_label = button("GitHub releases", lambda: webbrowser.open(RELEASES))
+        self.update_label = button("GitHub releases", self.open_update)
         actions.addWidget(self.update_label)
         if getattr(sys, "frozen", False) and not installed_executable():
             actions.addWidget(button("Windows Setup", lambda: self.offer_setup(manual=True)))
@@ -519,7 +532,7 @@ class App(QMainWindow):
         self.pages.addWidget(scroll_view(view))
 
     def make_lan(self):
-        view, content = section("LAN sync", "Pair your PCs to combine recorded VRChat activity and rewinds over your local network.")
+        view, content = section("LAN sync", "Combine activity and rewinds across your PCs by pairing them or choosing a shared activity file.")
         connection = panel(content, "Connection")
         self.lan_status = label("LAN sync is off", "muted")
         self.lan_status.setWordWrap(True)
@@ -528,6 +541,7 @@ class App(QMainWindow):
         self.lan_mode.addItem("Off", "off")
         self.lan_mode.addItem("Share from this PC", "host")
         self.lan_mode.addItem("Join another PC", "join")
+        self.lan_mode.addItem("Use a shared file", "file")
         connection.addWidget(self.lan_mode)
         lan = self.config.get("lan", {})
         self.lan_mode.setCurrentIndex(max(0, self.lan_mode.findData(lan.get("mode", "off"))))
@@ -563,11 +577,26 @@ class App(QMainWindow):
         self.join_code.setPlaceholderText("Paste the code copied on the host")
         joined.addWidget(self.join_code)
         connection.addWidget(self.join_box)
+        self.file_box = QWidget()
+        files = QVBoxLayout(self.file_box)
+        files.setContentsMargins(0, 4, 0, 0)
+        files.addWidget(label("Shared Rewind activity file", "muted"))
+        file_row = QHBoxLayout()
+        self.sync_file = QLineEdit(lan.get("file", ""))
+        self.sync_file.setPlaceholderText(r"\\computer\share\activity.rewind-sync")
+        file_row.addWidget(self.sync_file, 1)
+        file_row.addWidget(button("Browse…", self.pick_sync_file))
+        files.addLayout(file_row)
+        hint = label("Select the same writable file on each PC. A new file is created automatically. Anyone who can "
+                     "read the file can see the shared activity, so use a folder with the Windows permissions you want.", "muted")
+        hint.setWordWrap(True)
+        files.addWidget(hint)
+        connection.addWidget(self.file_box)
         connection.addWidget(button("Save LAN settings", self.save_lan, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
         local_data = panel(content, "What gets shared")
-        description = label("Paired devices exchange encrypted world visits and player activity. Each PC keeps a local "
-                            "copy and uses it to rebuild reports. Raw VRChat log files, VRCX databases, account data, "
-                            "and settings stay on their original PC.", "muted")
+        description = label("Sync shares world visits and player activity. Pairing encrypts the network exchange. "
+                            "Each PC keeps a local copy and rebuilds its reports. Raw VRChat logs, VRCX databases, "
+                            "account data, and settings stay on their original PC.", "muted")
         description.setWordWrap(True)
         local_data.addWidget(description)
         content.addStretch()
@@ -590,6 +619,7 @@ class App(QMainWindow):
         mode = self.lan_mode.currentData()
         self.host_box.setVisible(mode == "host")
         self.join_box.setVisible(mode == "join")
+        self.file_box.setVisible(mode == "file")
         lan = self.config.get("lan", {})
         address = self.lan_address.currentText()
         ready = lan.get("mode") == "host" and lan.get("address") == address and bool(lan.get("secret"))
@@ -613,6 +643,8 @@ class App(QMainWindow):
                 code = self.join_code.text().strip()
                 read_code(code)
                 lan["code"] = code
+            elif lan["mode"] == "file":
+                lan["file"] = str(shared_file_path(self.sync_file.text().strip()))
             self.apply_lan(lan)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Could not save LAN settings", str(error))
@@ -621,6 +653,16 @@ class App(QMainWindow):
         self.write_config(dict(self.config, lan=lan))
         self.sync.configure(lan)
         self.show_lan_controls()
+
+    def pick_sync_file(self):
+        selected, _ = QFileDialog.getSaveFileName(
+            self, "Choose or create the shared Rewind file", self.sync_file.text(),
+            f"Rewind activity (*{FILE_SUFFIX})", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if selected:
+            if not Path(selected).suffix:
+                selected += FILE_SUFFIX
+            self.sync_file.setText(selected)
 
     def reset_pairing(self):
         response = QMessageBox.question(self, "Reset pairing code",
@@ -671,26 +713,38 @@ class App(QMainWindow):
         elif dialog.clickedButton() == install:
             self.download_setup()
 
-    def download_setup(self):
+    def open_update(self):
+        if self.setup_update:
+            tag, release = self.setup_update
+            response = QMessageBox.question(self, "Update VRC Rewind",
+                f"{tag} is ready. Updating an all-users installation opens Windows Setup and requires administrator approval. Continue?")
+            if response == QMessageBox.StandardButton.Yes:
+                self.download_setup(tag, release, all_users=True)
+        else:
+            webbrowser.open(RELEASES)
+
+    def download_setup(self, tag=VERSION_TAG, release=None, all_users=False):
+        if self.setup_downloading:
+            return
         self.setup_downloading = True
         self.status.setText("Downloading and verifying Windows Setup…")
         self.tray.showMessage("VRC Rewind", "Downloading and verifying Windows Setup.")
 
         def download():
             try:
-                release = release_manifest(VERSION_TAG)
+                manifest = release if release is not None else release_manifest(tag)
                 directory = DATA / "setup"
                 directory.mkdir(parents=True, exist_ok=True)
-                staged = stage_download(release, VERSION_TAG, "VRCRewind-Setup.exe", directory, ".exe")
+                staged = stage_download(manifest, tag, "VRCRewind-Setup.exe", directory, ".exe")
                 path = directory / "VRCRewind-Setup.exe"
                 try:
                     staged.replace(path)
                 finally:
                     staged.unlink(missing_ok=True)
-                self.queue.put(("setup-ready", path))
+                self.queue.put(("setup-ready", (path, all_users)))
             except (OSError, ValueError):
                 logging.exception("Windows Setup download failed")
-                self.queue.put(("setup-failed", None))
+                self.queue.put(("setup-failed", tag))
         threading.Thread(target=download, daemon=True).start()
 
     def tray_activated(self, reason):
@@ -903,6 +957,15 @@ class App(QMainWindow):
             elif action == "update":
                 self.tray.setToolTip(f"VRC Rewind — {value} available")
                 self.update_label.setText(f"Download {value} on GitHub")
+            elif action == "machine-update":
+                tag, manifest, manual = value
+                already_available = self.setup_update and self.setup_update[0] == tag
+                self.setup_update = tag, manifest
+                self.update_label.setText(f"Install {tag} with Setup")
+                if manual:
+                    self.open_update()
+                elif not already_available:
+                    self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} for all users.")
             elif action == "notice":
                 QMessageBox.information(self, "VRC Rewind", value)
             elif action == "update-failed":
@@ -915,13 +978,13 @@ class App(QMainWindow):
                 self.render_archive()
                 webbrowser.open(path.resolve().as_uri())
             elif action == "setup-ready":
-                self.launch_setup(value)
+                self.launch_setup(*value)
             elif action == "setup-failed":
                 self.setup_downloading = False
                 response = QMessageBox.question(self, "Windows Setup",
                     "Setup could not be downloaded or verified. Open the GitHub release page?")
                 if response == QMessageBox.StandardButton.Yes:
-                    webbrowser.open(f"{RELEASES}/tag/{VERSION_TAG}")
+                    webbrowser.open(f"{RELEASES}/tag/{value}")
             elif action == "install":
                 self.install(*value)
             elif action == "update-done":
@@ -945,7 +1008,9 @@ class App(QMainWindow):
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
-                    if getattr(sys, "frozen", False):
+                    if getattr(sys, "frozen", False) and machine_install():
+                        self.queue.put(("machine-update", (tag, release, manual)))
+                    elif getattr(sys, "frozen", False):
                         staged = stage_download(release, tag, "VRCRewind.exe", Path(sys.executable).parent, ".update")
                         self.queue.put(("install", (tag, staged, manual)))
                     else:
@@ -964,9 +1029,10 @@ class App(QMainWindow):
                 self.queue.put(("update-done", None))
         threading.Thread(target=check, daemon=True).start()
 
-    def launch_setup(self, path):
+    def launch_setup(self, path, all_users=False):
         try:
-            subprocess.Popen([str(path)], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+            command = [str(path), "/ALLUSERS"] if all_users else [str(path)]
+            subprocess.Popen(command, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
         except OSError as error:
             self.setup_downloading = False
             QMessageBox.warning(self, "Could not run Windows Setup", str(error))

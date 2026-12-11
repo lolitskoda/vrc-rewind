@@ -3,14 +3,17 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import msvcrt
 import os
 import re
 import socket
 import sqlite3
 import threading
+import uuid
 from contextlib import closing
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -28,6 +31,9 @@ HEX32 = re.compile(r"[0-9a-f]{32}")
 LAN_RANGES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
                                           "169.254.0.0/16", "127.0.0.0/8")))
 KINDS = {"visit", "next-name", "name", "self", "joined", "left", "exit"}
+FILE_SUFFIX = ".rewind-sync"
+FILE_FORMAT = "VRCRewind shared activity v1"
+MAX_LINE = 16 * 1024
 
 
 def is_lan(address):
@@ -215,6 +221,86 @@ def exchange(db, address, secret, port=PORT):
     return len(incoming) == PAGE or len(events) == PAGE or (bool(known) and identity != known)
 
 
+def shared_file_path(value):
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.lower() != FILE_SUFFIX:
+        raise ValueError(f"Choose an absolute path ending in {FILE_SUFFIX}.")
+    return path
+
+
+def file_line(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def sync_file(db, value):
+    path = shared_file_path(value)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_BINARY)
+    with os.fdopen(fd, "r+b") as stream:
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            raise OSError("The file is busy. Rewind will retry shortly.") from error
+        line = stream.readline(MAX_LINE)
+        if not line:
+            line = file_line({"format": FILE_FORMAT, "id": uuid.uuid4().hex})
+            stream.write(line)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            header = json.loads(line)
+            if not line.endswith(b"\n") or header["format"] != FILE_FORMAT or not HEX32.fullmatch(header["id"]):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+            raise ValueError("This is not a Rewind shared file.") from error
+        journal = header["id"]
+        state_key = "file:" + journal
+        initial = stream.tell()
+        end = stream.seek(0, os.SEEK_END)
+        row = db.execute("SELECT value FROM sync_state WHERE name=?", (state_key,)).fetchone()
+        position = int(row[0]) if row else initial
+        with db:
+            if not initial <= position <= end:
+                # A shorter replacement needs a fresh pass before exporting again.
+                db.execute("DELETE FROM file_seen WHERE journal=?", (journal,))
+                position = initial
+            stream.seek(position)
+            for _ in range(PAGE):
+                line = stream.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE:
+                    raise ValueError("The shared file contains an oversized record.")
+                if not line.endswith(b"\n"):
+                    # An interrupted append may leave a final partial line.
+                    stream.truncate(position)
+                    stream.seek(position)
+                    end = position
+                    break
+                record = validate_events([json.loads(line)])[0]
+                identity = merge_event(db, record)
+                db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
+                position = stream.tell()
+            if not row or int(row[0]) != position:
+                db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)", (state_key, str(position)))
+            # Import the existing file first, so copied activity is not appended again.
+            if position < end:
+                return True
+            outgoing = db.execute("""
+                SELECT identity,stream,offset,stamp,kind,key,label FROM shared_events AS events
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM file_seen WHERE journal=? AND identity=events.identity
+                )
+                ORDER BY seq LIMIT ?
+                """, (journal, PAGE)).fetchall()
+            if outgoing:
+                for identity, *record in outgoing:
+                    stream.write(file_line(record))
+                    db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
+                stream.flush()
+                os.fsync(stream.fileno())
+            return len(outgoing) == PAGE
+
+
 class LanSync:
     def __init__(self, database, publish):
         self.database = database
@@ -247,12 +333,19 @@ class LanSync:
                             if self.stop.is_set() or self.changed.is_set() or not exchange(db, address, secret):
                                 break
                     self.publish(f"Synced with {address}")
+                elif mode == "file":
+                    with closing(sqlite3.connect(self.database, timeout=4)) as db:
+                        for _ in range(8):
+                            if self.stop.is_set() or self.changed.is_set() or not sync_file(db, configuration["file"]):
+                                break
+                    self.publish("Shared file synced")
                 else:
                     self.publish("LAN sync is off")
             except PermissionError as error:
                 self.publish(str(error))
-            except (OSError, sqlite3.Error, ValueError, KeyError, InvalidTag, http.client.HTTPException) as error:
-                message = "Could not start sharing" if mode == "host" else "Could not sync with the host"
+            except (OSError, sqlite3.Error, ValueError, KeyError, InvalidTag, RecursionError, http.client.HTTPException) as error:
+                message = {"host": "Could not start sharing", "file": "Could not sync the shared file"}.get(
+                    mode, "Could not sync with the host")
                 self.publish(f"{message}. {error}")
             self.changed.wait(8)
 
