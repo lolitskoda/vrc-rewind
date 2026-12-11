@@ -36,10 +36,11 @@ from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, rea
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 3)
+VERSION = (1, 0, 4)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
+RELEASE_API = f"https://api.github.com/repos/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
@@ -55,13 +56,32 @@ $restart = @()
 if ($env:VRC_REWIND_UPDATE_BACKGROUND -eq 'yes') { $restart += '--background' }
 try {
     Wait-Process -Id ([int]$env:VRC_REWIND_UPDATE_PID) -Timeout 30 -ErrorAction SilentlyContinue
+    if ($env:VRC_REWIND_UPDATE_PARENT) {
+        $bootloader = Get-Process -Id ([int]$env:VRC_REWIND_UPDATE_PARENT) -ErrorAction SilentlyContinue
+        if ($bootloader -and $bootloader.Path -eq $exe) {
+            Wait-Process -InputObject $bootloader -Timeout 30 -ErrorAction SilentlyContinue
+        }
+    }
     $directory = [System.IO.Path]::GetDirectoryName($exe)
-    $installArgs = '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $directory + '"')
-    $installer = Start-Process -FilePath $download -ArgumentList $installArgs -Wait -PassThru
-    if ($installer.ExitCode -ne 0) { throw "Windows Setup exited with code $($installer.ExitCode)" }
+    $commonArgs = '/CURRENTUSER', '/NORESTART', ('/DIR="' + $directory + '"')
+    if ($env:VRC_REWIND_SETUP_LOG) { $commonArgs += ('/LOG="' + $env:VRC_REWIND_SETUP_LOG + '"') }
+    try {
+        $installer = Start-Process -FilePath $download -ArgumentList ($commonArgs + '/VERYSILENT' + '/SUPPRESSMSGBOXES') -Wait -PassThru
+        if ($installer.ExitCode -ne 0) { throw "Background Setup exited with code $($installer.ExitCode)" }
+    } catch {
+        $_ | Out-File -LiteralPath $env:VRC_REWIND_UPDATE_LOG -Append
+        $installer = Start-Process -FilePath $download -ArgumentList $commonArgs -Wait -PassThru
+        if ($installer.ExitCode -eq 2) {
+            $restart += '--skip-update'
+        } elseif ($installer.ExitCode -eq 0) {
+            exit 0
+        } else {
+            throw "Interactive Setup exited with code $($installer.ExitCode)"
+        }
+    }
 } catch {
     $_ | Out-File -LiteralPath $env:VRC_REWIND_UPDATE_LOG -Append
-    $restart += '--skip-update'
+    $restart += '--skip-update', '--update-failed'
 } finally {
     Remove-Item -LiteralPath $download -ErrorAction SilentlyContinue
 }
@@ -99,11 +119,13 @@ def machine_install():
     return Path(sys.executable) in installation_paths(winreg.HKEY_LOCAL_MACHINE)
 
 
-def release_manifest(tag=None):
-    request = Request(UPDATE_MANIFEST, headers={"User-Agent": "VRC-Rewind", "Cache-Control": "no-cache"})
-    with urlopen(request, timeout=10) as response:
-        raw = response.read(16385)
-    if len(raw) > 16384:
+def read_manifest(url, tag):
+    request = Request(url, headers={"User-Agent": "VRC-Rewind", "Cache-Control": "no-cache",
+                                    "Accept": "application/vnd.github+json, application/json;q=0.9"})
+    maximum = 262144 if url.startswith(RELEASE_API + "/") else 16384
+    with urlopen(request, timeout=8) as response:
+        raw = response.read(maximum + 1)
+    if len(raw) > maximum:
         raise ValueError("The release manifest exceeded its size limit.")
     manifest = json.loads(raw)
     if not isinstance(manifest, dict):
@@ -115,10 +137,23 @@ def release_manifest(tag=None):
     assets = manifest.get("assets")
     if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
         raise ValueError("The release manifest has an invalid download list.")
+    asset_details(manifest, published_tag, "VRCRewind-Setup.exe")
     return manifest
 
 
-def stage_download(release, tag, name, directory, suffix):
+def release_manifest(tag=None, fresh=False):
+    api = f"{RELEASE_API}/tags/{tag}" if tag else f"{RELEASE_API}/latest"
+    urls = (api, UPDATE_MANIFEST) if fresh else (UPDATE_MANIFEST, api)
+    failures = []
+    for url in urls:
+        try:
+            return read_manifest(url, tag)
+        except (OSError, ValueError) as error:
+            failures.append(error)
+    raise failures[-1] from failures[0]
+
+
+def asset_details(release, tag, name):
     url = f"{RELEASES}/download/{tag}/{name}"
     asset = next((entry for entry in release.get("assets", [])
                   if entry.get("browser_download_url") == url and entry.get("name") == name), {})
@@ -127,6 +162,11 @@ def stage_download(release, tag, name, directory, suffix):
     if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
             or type(size) is not int or not 0 < size <= 128 * 1024 * 1024):
         raise ValueError("GitHub has not provided a verifiable Windows executable.")
+    return url, digest, size
+
+
+def stage_download(release, tag, name, directory, suffix):
+    url, digest, size = asset_details(release, tag, name)
     staged = None
     try:
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".vrc-rewind-", suffix=suffix,
@@ -339,6 +379,9 @@ class App(QMainWindow):
         self.tray.messageClicked.connect(lambda: self.show_page(2, True))
         self.tray.activated.connect(self.tray_activated)
         self.tray.show()
+        if "--update-failed" in sys.argv:
+            self.tray.showMessage("Rewind update did not finish",
+                                  "Quit Rewind from the tray before retrying Setup. The installer log is in the setup folder.")
         if not self.config:
             self.show_page(2)
         elif self.config.get("startup") and not os.getenv("VRC_REWIND_DATA"):
@@ -586,15 +629,16 @@ class App(QMainWindow):
         self.reset_code = button("Reset code", self.reset_pairing)
         host_actions.addWidget(self.reset_code)
         host.addLayout(host_actions)
-        host_info = label(f"Keep this PC online to sync. If Windows Firewall asks, allow access on Private networks "
-                          f"(TCP port {PORT}). Anyone with the pairing code can join.", "muted")
+        host_info = label(f"Use the recommended address for PCs on your home network. Keep this PC online and copy "
+                          f"the new code after changing its address. If Windows Firewall asks, allow access on "
+                          f"Private networks (TCP {PORT}). Anyone with the code can join.", "muted")
         host_info.setWordWrap(True)
         host.addWidget(host_info)
         connection.addWidget(self.host_box)
         self.join_box = QWidget()
         joined = QVBoxLayout(self.join_box)
         joined.setContentsMargins(0, 4, 0, 0)
-        joined.addWidget(label("Pairing code from the host PC", "muted"))
+        joined.addWidget(label("Pairing code from the host PC. Pairing exchanges activity over the network.", "muted"))
         self.join_code = QLineEdit(lan.get("code", ""))
         self.join_code.setEchoMode(QLineEdit.EchoMode.Password)
         self.join_code.setPlaceholderText("Paste the code copied on the host")
@@ -629,11 +673,13 @@ class App(QMainWindow):
         self.refresh_addresses()
 
     def refresh_addresses(self):
-        saved = self.lan_address.currentText() or self.config.get("lan", {}).get("address", "")
+        saved = self.lan_address.currentData() or self.config.get("lan", {}).get("address", "")
         self.lan_address.blockSignals(True)
         self.lan_address.clear()
-        self.lan_address.addItems(local_addresses())
-        if (index := self.lan_address.findText(saved)) >= 0:
+        for index, address in enumerate(local_addresses()):
+            note = " · link-local" if address.startswith("169.254.") else " · recommended" if index == 0 else ""
+            self.lan_address.addItem(address + note, address)
+        if (index := self.lan_address.findData(saved)) >= 0:
             self.lan_address.setCurrentIndex(index)
         self.lan_address.blockSignals(False)
         self.show_lan_controls()
@@ -644,7 +690,7 @@ class App(QMainWindow):
         self.join_box.setVisible(mode == "join")
         self.file_box.setVisible(mode == "file")
         lan = self.config.get("lan", {})
-        address = self.lan_address.currentText()
+        address = self.lan_address.currentData()
         ready = lan.get("mode") == "host" and lan.get("address") == address and bool(lan.get("secret"))
         self.host_code.setText(make_code(address, bytes.fromhex(lan["secret"])) if ready else "")
         self.copy_code.setEnabled(ready)
@@ -658,7 +704,7 @@ class App(QMainWindow):
         lan = dict(self.config.get("lan", {}), mode=self.lan_mode.currentData())
         try:
             if lan["mode"] == "host":
-                address = self.lan_address.currentText()
+                address = self.lan_address.currentData()
                 if not address:
                     raise ValueError("Connect this PC to a private IPv4 network, then reopen LAN sync.")
                 lan.update(address=address, secret=lan.get("secret") or os.urandom(32).hex())
@@ -1082,7 +1128,7 @@ class App(QMainWindow):
 
         def check():
             try:
-                release = release_manifest()
+                release = release_manifest(fresh=manual)
                 tag = release.get("tag_name", "")
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
@@ -1130,8 +1176,10 @@ class App(QMainWindow):
             VRC_REWIND_UPDATE_EXE=sys.executable,
             VRC_REWIND_UPDATE_FILE=str(staged),
             VRC_REWIND_UPDATE_PID=str(os.getpid()),
+            VRC_REWIND_UPDATE_PARENT=str(os.getppid()),
             VRC_REWIND_UPDATE_BACKGROUND="yes" if not self.isVisible() else "no",
             VRC_REWIND_UPDATE_LOG=str(DATA / "app.log"),
+            VRC_REWIND_SETUP_LOG=str(staged.parent / "last-install.log"),
             PYINSTALLER_RESET_ENVIRONMENT="1",
         )
         encoded = base64.b64encode(UPDATE_SCRIPT.encode("utf-16-le")).decode("ascii")

@@ -1,11 +1,15 @@
 import hashlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
+from base64 import b64encode
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import app
 from report import activity_bins, render_report, save_report
@@ -77,12 +81,61 @@ class UpdateTests(unittest.TestCase):
         with patch("app.urlopen", return_value=io.BytesIO(payload)) as request:
             self.assertEqual(app.release_manifest()["tag_name"], app.VERSION_TAG)
             self.assertTrue(request.call_args.args[0].full_url.endswith("/release-updates/rewind-update.json"))
-        with patch("app.urlopen", return_value=io.BytesIO(payload)):
+        with patch("app.urlopen", side_effect=[io.BytesIO(payload), io.BytesIO(payload)]):
             with self.assertRaises(ValueError):
                 app.release_manifest("v0.0.1")
-        with patch("app.urlopen", return_value=io.BytesIO(b" " * 17000)):
+        with patch("app.urlopen", side_effect=[io.BytesIO(b" " * 17000), io.BytesIO(b" " * 262145)]):
             with self.assertRaises(ValueError):
                 app.release_manifest()
+
+    def test_missing_feed_uses_github_release_api(self):
+        payload = json.dumps(self.manifest()).encode()
+        missing = HTTPError(app.UPDATE_MANIFEST, 404, "not found", None, None)
+        with patch("app.urlopen", side_effect=[missing, io.BytesIO(payload)]) as request:
+            self.assertEqual(app.release_manifest()["tag_name"], app.VERSION_TAG)
+            self.assertEqual([call.args[0].full_url for call in request.call_args_list],
+                             [app.UPDATE_MANIFEST, f"{app.RELEASE_API}/latest"])
+
+    def test_manual_check_falls_back_to_feed_when_github_api_is_rate_limited(self):
+        payload = json.dumps(self.manifest()).encode()
+        limit = HTTPError(f"{app.RELEASE_API}/latest", 403, "rate limited", None, None)
+        with patch("app.urlopen", side_effect=[limit, io.BytesIO(payload)]) as request:
+            self.assertEqual(app.release_manifest(fresh=True)["tag_name"], app.VERSION_TAG)
+            self.assertEqual([call.args[0].full_url for call in request.call_args_list],
+                             [f"{app.RELEASE_API}/latest", app.UPDATE_MANIFEST])
+
+    def test_background_install_failure_opens_visible_setup_in_same_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            downloaded = root / "Setup.exe"
+            downloaded.touch()
+            setup_args = root / "setup-args.txt"
+            error_log = root / "errors.log"
+            environment = dict(
+                os.environ, VRC_REWIND_UPDATE_EXE=str(root / "existing app" / "VRCRewind.exe"),
+                VRC_REWIND_UPDATE_FILE=str(downloaded), VRC_REWIND_UPDATE_PID="2147483646",
+                VRC_REWIND_UPDATE_PARENT="", VRC_REWIND_UPDATE_LOG=str(error_log),
+                REWIND_TEST_TRACE=str(setup_args),
+            )
+            fake_setup = (
+                "function Start-Process {\n"
+                " param($FilePath,$ArgumentList,[switch]$Wait,[switch]$PassThru)\n"
+                " Add-Content -LiteralPath $env:REWIND_TEST_TRACE -Value ($ArgumentList -join '|')\n"
+                " if ($ArgumentList -contains '/VERYSILENT') { return [pscustomobject]@{ExitCode=5} }\n"
+                " return [pscustomobject]@{ExitCode=0}\n"
+                "}\n"
+            )
+            script = b64encode((fake_setup + app.UPDATE_SCRIPT).encode("utf-16-le")).decode()
+            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", script],
+                           env=environment, timeout=15, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            attempts = setup_args.read_text().splitlines()
+            self.assertEqual(len(attempts), 2)
+            self.assertIn("/VERYSILENT", attempts[0])
+            self.assertNotIn("/VERYSILENT", attempts[1])
+            self.assertIn('/DIR="' + str(root / "existing app") + '"', attempts[1])
+            self.assertIn("/CURRENTUSER", attempts[1])
+            self.assertIn("code 5", error_log.read_text(encoding="utf-16"))
 
     def test_only_expected_urls_and_verified_bytes_are_staged(self):
         manifest = self.manifest()

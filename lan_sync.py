@@ -49,7 +49,18 @@ def local_addresses():
         addresses = {entry[4][0] for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
     except OSError:
         return []
-    return sorted(address for address in addresses if is_lan(address) and not address.startswith("127."))
+    preferred = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            # UDP connect selects a local route here without sending traffic.
+            route.connect(("192.0.2.1", 9))
+            preferred = route.getsockname()[0]
+    except OSError:
+        pass
+    return sorted(
+        (address for address in addresses if is_lan(address) and not address.startswith("127.")),
+        key=lambda address: (address != preferred, ipaddress.IPv4Address(address).is_link_local, address),
+    )
 
 
 def make_code(address, secret):

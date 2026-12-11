@@ -46,8 +46,10 @@ Rewind saves your selections in the `history_sources` section of `%LOCALAPPDATA%
 ## Share activity between your PCs
 
 1. Put the PCs on the same private IPv4 network and update each one to v0.4.0 or later.
-2. On one PC, open **LAN sync**, choose **Share from this PC**, select its LAN address, and save. If Windows Firewall asks, allow the app on private networks. The host listens on TCP port 47842.
+2. On one PC, open **LAN sync**, choose **Share from this PC**, select the recommended LAN address, and save. If Windows Firewall asks, allow the app on private networks. The host listens on TCP port 47842.
 3. Choose **Copy code**. On each other PC, choose **Join another PC**, paste that code, and save.
+
+If the host address changes, copy its current pairing code to the other PCs again. A paired connection exchanges activity directly. If you use a shared file instead, every PC has to select the same writable file.
 
 Sync is off by default. Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
 
@@ -63,7 +65,9 @@ Rewind uses the file to exchange activity while keeping a separate local databas
 
 Rewind stores activity, settings, and reports in `%LOCALAPPDATA%\VRCRewind`. Activity stays on your computer unless you enable sync. GitHub receives requests to check for and download updates. Your logs, databases, and reports stay out of those requests.
 
-With automatic updates enabled, Rewind checks at launch and every six hours, then verifies Windows Setup against the published SHA-256 checksum. Per-user updates install and restart Rewind automatically. All-users updates ask you to open Windows Setup and approve the update as an administrator. You can turn automatic updates off in **Settings**.
+With automatic updates enabled, Rewind checks at launch and every six hours, then verifies Windows Setup against the published SHA-256 checksum. If the update feed is unavailable, Rewind checks GitHub Releases directly. Per-user updates wait for the app and launcher to exit before installing. If the background installer fails, Rewind opens normal Windows Setup. All-users updates ask you to open Setup and approve the update as an administrator. You can turn automatic updates off in **Settings**.
+
+For a manual install, right-click the Rewind tray icon and choose **Quit** before running Setup. Closing the dashboard leaves Rewind running and can prevent Windows from replacing the executable. The latest automatic installer log is at `%LOCALAPPDATA%\VRCRewind\setup\last-install.log`.
 
 If Rewind is running from an older portable copy with no registered installation, it offers to migrate you to Windows Setup. **Keep portable** dismisses the prompt. **Windows Setup** in Settings lets you install later.
 

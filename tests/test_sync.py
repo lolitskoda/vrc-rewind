@@ -7,9 +7,10 @@ from contextlib import closing
 from pathlib import Path
 from threading import Thread
 from time import sleep
+from unittest.mock import patch
 
 from collector import live_data, merge_event, open_store, share_record
-from lan_sync import LanHost, exchange, make_code, read_code, sync_file
+from lan_sync import LanHost, exchange, local_addresses, make_code, read_code, sync_file
 
 
 def record(device, index):
@@ -33,6 +34,13 @@ class SyncTests(unittest.TestCase):
             make_code("8.8.8.8", secret)
         with self.assertRaises(ValueError):
             read_code("RW1-not-a-code")
+
+    def test_network_route_is_preferred_over_virtual_and_link_local_addresses(self):
+        addresses = [(None, None, None, None, (ip, 0))
+                     for ip in ("169.254.10.11", "172.31.16.1", "192.168.50.11", "127.0.0.1")]
+        with patch("lan_sync.socket.getaddrinfo", return_value=addresses), patch("lan_sync.socket.socket") as socket:
+            socket.return_value.__enter__.return_value.getsockname.return_value = ("192.168.50.11", 0)
+            self.assertEqual(local_addresses(), ["192.168.50.11", "172.31.16.1", "169.254.10.11"])
 
     def test_encrypted_lan_relays_batches_without_duplicate_writes(self):
         secret = os.urandom(32)
