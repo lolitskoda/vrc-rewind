@@ -6,7 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from collector import open_store
+from collector import LogCollector, live_data, open_store
 from history_sources import combined_history, default_source_paths, history_paths, import_history, read_history
 
 
@@ -42,6 +42,47 @@ class HistorySourcesTests(unittest.TestCase):
         with closing(open_store(store)) as db:
             import_history(db, paths, 7 * 86400 + 4)
             self.assertEqual(combined_history(db, {})[key]["combined"]["counts"]["World visits"], 2)
+
+    def test_matches_cross_source_events_and_keeps_repeat_sessions_and_highlights(self):
+        stamp = datetime(2026, 11, 12, 18, tzinfo=timezone.utc)
+        local = stamp.astimezone()
+        first = stamp.isoformat()
+        duplicate = stamp.replace(second=3).isoformat()
+        second = stamp.replace(hour=20).isoformat()
+        vrcx = self.create("VRCX.sqlite3", f"""
+            CREATE TABLE gamelog_location(created_at, world_id, world_name, location);
+            INSERT INTO gamelog_location VALUES ('{first}', 'wrld_test', 'Example', 'wrld_test:100');
+            INSERT INTO gamelog_location VALUES ('{second}', 'wrld_test', 'Example', 'wrld_test:100');
+        """)
+        vrcx0 = self.create("VRCX-0.sqlite3", f"""
+            CREATE TABLE gamelog_location(created_at, world_id, world_name, location);
+            INSERT INTO gamelog_location VALUES ('{duplicate}', 'wrld_test', 'Example', 'wrld_test:100');
+            INSERT INTO gamelog_location VALUES ('{duplicate}', 'wrld_test', 'Example', 'wrld_test:200');
+        """)
+        vrcnext = self.create("VRCNData.db", f"""
+            CREATE TABLE events(timestamp, type, world_id, world_name, location);
+            INSERT INTO events VALUES ('{duplicate}', 'instance_join', 'wrld_test', 'Example', 'wrld_test:100');
+            INSERT INTO events VALUES ('{second}', 'instance_join', 'wrld_only', 'Companion-only world', 'wrld_only:900');
+        """)
+        lines = [
+            'Initialized PlayerAPI "Test Me" is local',
+            "Entering Room: Example", "Joining wrld_test",
+            "OnPlayerJoined Another Person (usr_other)", "Switching Test Me to avatar Fox",
+            "OnPlayerMuted Another Person (usr_other)", "OnPlayerUnmuted Another Person (usr_other)",
+            "Downloaded avatar avtr_test (1048576 bytes)", "Downloaded world wrld_test (524288 bytes)",
+        ]
+        (self.root / "output_log_fixture.txt").write_text("".join(
+            f"{local:%Y.%m.%d %H:%M:%S} Log - [Behaviour] {line}\n" for line in lines), encoding="utf-8")
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            import_history(db, {"vrcx": vrcx, "vrcx0": vrcx0, "vrcnext": vrcnext}, 5)
+            LogCollector().collect(db, self.root)
+            _, live = live_data(db, include_events=True)
+            report = combined_history(db, live)[("Monthly", "2026-11-01")]["combined"]
+            self.assertEqual(report["worlds"], [("Example", 3), ("Companion-only world", 1)])
+            self.assertEqual(report["people"], [("Another Person", 1)])
+            self.assertEqual(report["own_avatars"], [("Fox", 1)])
+            self.assertEqual((report["counts"]["Mutes"], report["counts"]["Unmutes"]), (1, 1))
+            self.assertEqual(report["downloads"], {"avatar-download": 1048576, "world-download": 524288})
 
     def test_vrcx_variants_share_the_game_log_schema(self):
         path = self.create("history.sqlite3", """

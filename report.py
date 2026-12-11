@@ -75,7 +75,7 @@ def render_report(period, stamp, live, history):
     nav += history_links
     nav.append('<a href="#coverage">Data coverage</a>')
     coverage = (
-        "Counts come from local VRChat activity and imported companion summaries. Overlapping daily counts use the largest available count for each metric and world."
+        "Counts come from local VRChat activity and imported companion events. Matching observations are counted once, and source-only events fill gaps."
         if "combined" in (history or {})
         else "Counts reflect activity available on this PC, including any records synced from other PCs. VRChat logs and companion databases may overlap. Their totals appear separately."
     )

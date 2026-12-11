@@ -25,11 +25,13 @@ Automatic reports use each PC’s local clock.
 
 December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Download PNG** saves the full report, a single section, or each section as a separate image. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
-Weekly, Monthly, and Yearly use the same card layout. **Sync history now** imports configured companion databases immediately. **LAN sync → Sync now** checks the saved connection or shared file.
+Weekly, Monthly, and Yearly use the same responsive card layout. Use the section picker to explore highlights, activity, top worlds, people, avatars, voice, and downloads. **Activity** can focus on an individual day, and **Surprise me** picks a recorded day. **Sync history now** imports configured companion databases immediately. **LAN sync → Sync now** checks the saved connection or shared file.
 
 ## Supported companion databases
 
-Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves daily summaries in its local activity database. For each day, the combined report keeps the largest count reported for each comparable metric and world, so overlapping data is not added twice. This can undercount separate sessions on the same day when they use the same world or metric. Imported days remain available if a source is moved or removed.
+Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves event records in its local activity database. Matching events from different sources within five seconds are treated as one observation when the IDs or names match and any known instance IDs agree. Other sessions and source-only events remain available. A match can fill in a missing world or player name. Older summaries remain available where the original event history cannot be reimported.
+
+People are ranked by recorded encounters. Your avatar ranking uses recorded switches by the local player. Mute, unmute, and download totals require explicit events in the available data. Download bytes reflect reported completed transfers, and historical files may lack those entries.
 
 | Companion | Default file or import |
 | --- | --- |
@@ -77,7 +79,7 @@ If Rewind is running from an older portable copy with no registered installation
 
 On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The build puts the application binary at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
-To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup and the two compatibility files old updaters request by name. It also updates the Setup checksum manifest on the `release-updates` branch.
+Versions use **major.minor.patch**. Increment major for breaking changes, minor for new features, or patch for bug fixes. To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup and the two compatibility files old updaters request by name. It also updates the Setup checksum manifest on the `release-updates` branch.
 
 ## Test and benchmark
 

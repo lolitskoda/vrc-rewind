@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import random
 import re
 import sqlite3
 import subprocess
@@ -37,7 +38,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 10)
+VERSION = (1, 1, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -298,6 +299,8 @@ def make_table(headers, maximum):
 
 
 class RewindPreview(QLabel):
+    width_changed = Signal()
+
     def __init__(self):
         super().__init__()
         self.setScaledContents(True)
@@ -311,7 +314,9 @@ class RewindPreview(QLabel):
         self.setFixedHeight(round(self.width() * self.aspect))
 
     def resizeEvent(self, event):
-        self.setFixedHeight(round(event.size().width() * self.aspect))
+        if event.size().width() != event.oldSize().width():
+            self.setFixedHeight(round(event.size().width() * self.aspect))
+            self.width_changed.emit()
         super().resizeEvent(event)
 
 
@@ -511,9 +516,24 @@ class App(QMainWindow):
         report_controls = QHBoxLayout()
         report_controls.addWidget(self.download_rewind)
         report_controls.addWidget(button("Sync history now", self.refresh_history))
+        self.explore = QComboBox()
+        self.explore.setAccessibleName("Explore rewind section")
+        self.explore.currentIndexChanged.connect(self.render_archive)
+        report_controls.addWidget(self.explore)
+        self.explore_day = QComboBox()
+        self.explore_day.setAccessibleName("Explore active day")
+        self.explore_day.currentIndexChanged.connect(self.render_archive)
+        report_controls.addWidget(self.explore_day)
+        self.surprise = button("Surprise me", self.surprise_day)
+        report_controls.addWidget(self.surprise)
         report_controls.addStretch()
         content.addLayout(report_controls)
         self.saved_rewind = RewindPreview()
+        self.preview_resize = QTimer(self)
+        self.preview_resize.setSingleShot(True)
+        self.preview_resize.setInterval(90)
+        self.preview_resize.timeout.connect(self.render_archive)
+        self.saved_rewind.width_changed.connect(self.preview_resize.start)
         content.addWidget(self.saved_rewind)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
@@ -921,12 +941,12 @@ class App(QMainWindow):
                         newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
                         live_changed = newest != last_event
                         if live_changed:
-                            summary, live_days = live_data(db, include_daily=True)
+                            summary, live_events = live_data(db, include_events=True)
                             last_event = newest
                             delay = 4
                         archive_changed = False
-                        if live_changed or check_sources:
-                            fresh = combined_history(db, live_days)
+                        if live_changed or check_sources or db.total_changes != before:
+                            fresh = combined_history(db, live_events)
                             archive_changed = fresh != archive
                             archive = fresh
                         if (live_changed or archive_changed or today != last_report_day
@@ -980,6 +1000,9 @@ class App(QMainWindow):
 
     def select_period(self, period):
         self.period = period
+        self.explore.blockSignals(True)
+        self.explore.setCurrentIndex(0)
+        self.explore.blockSignals(False)
         self.refresh_dates()
 
     def remember_rewind_date(self, *_):
@@ -994,6 +1017,12 @@ class App(QMainWindow):
     def sync_lan_now(self):
         self.lan_status.setText("Checking the saved LAN connection…")
         self.sync.sync_now()
+
+    def surprise_day(self):
+        if self.explore_day.count() <= 1:
+            return
+        self.explore.setCurrentIndex(self.explore.findData("activity"))
+        self.explore_day.setCurrentIndex(random.randrange(1, self.explore_day.count()))
 
     def refresh_dates(self):
         current = period_starts(date.today())[self.period]
@@ -1045,11 +1074,37 @@ class App(QMainWindow):
             except (OSError, UnicodeError):
                 pass
         sections = image_sections(*key, None, history)
+        selected = self.explore.currentData()
+        self.explore.blockSignals(True)
+        self.explore.clear()
+        self.explore.addItem("Full rewind", "")
+        for name, (title, _, _) in sections.items():
+            self.explore.addItem(title, name)
+        self.explore.setCurrentIndex(max(0, self.explore.findData(selected)))
+        selected = self.explore.currentData()
+        self.explore.blockSignals(False)
+        self.explore.setVisible(bool(sections))
+        details = (history or {}).get("combined", {}).get("days", {})
+        picked_day = self.explore_day.currentData()
+        self.explore_day.blockSignals(True)
+        self.explore_day.clear()
+        self.explore_day.addItem("All active days", "")
+        for day in sorted(details, reverse=True):
+            self.explore_day.addItem(date.fromisoformat(day).strftime("%b %d, %Y"), day)
+        self.explore_day.setCurrentIndex(max(0, self.explore_day.findData(picked_day)))
+        picked_day = self.explore_day.currentData()
+        self.explore_day.blockSignals(False)
+        self.explore_day.setVisible(bool(details) and selected == "activity")
+        self.surprise.setVisible(bool(details))
+        shown = sections.values() if not selected else [sections[selected]]
+        if selected == "activity" and picked_day in details:
+            shown = [(date.fromisoformat(picked_day).strftime("Activity on %b %d"), details[picked_day].items(), "")]
         if history or generated:
-            preview = key, history, archived
+            width = max(440, (self.saved_rewind.width() // 16) * 16)
+            preview = key, history, archived, selected, picked_day, width
             if preview != self.preview_data:
                 try:
-                    self.saved_rewind.set_image(render_rewind_image(*key, sections.values(), archived, scale=1))
+                    self.saved_rewind.set_image(render_rewind_image(*key, shown, archived, scale=1, width=width))
                     self.preview_data = preview
                 except OSError:
                     self.saved_rewind.hide()

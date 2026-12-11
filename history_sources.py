@@ -1,10 +1,11 @@
+import hashlib
 import json
 import os
 import sqlite3
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from recap_schedule import recap_periods
@@ -173,7 +174,7 @@ def read_history(key, path, *, daily=False):
 
 
 def import_history(db, paths, now, *, force=False):
-    """Import read-only companion summaries once a week per configured source."""
+    """Import read-only companion records once a week per configured source."""
     errors = []
     found = False
     for key, path in paths.items():
@@ -185,41 +186,188 @@ def import_history(db, paths, now, *, force=False):
         try:
             exists = path.is_file()
             found |= exists
-            days = read_history(key, path, daily=True) if exists else {}
+            events = read_events(key, path) if exists else []
         except (OSError, sqlite3.Error, ValueError):
-            days = {}
+            events = []
             errors.append(f"Could not import {HISTORY_SOURCES[key].name} history.")
         with db:
-            for day, value in days.items():
-                db.execute("INSERT OR REPLACE INTO companion_days VALUES (?, ?, ?)",
-                           (key, day, json.dumps(value, ensure_ascii=False)))
+            db.executemany("INSERT OR IGNORE INTO rewind_events VALUES (?,?,?,?,?,?,?)",
+                           ((key, *event) for event in events))
             db.execute("INSERT OR REPLACE INTO history_imports VALUES (?, ?, ?)", (key, str(path), now))
     if force and not found and not errors:
         return "No companion databases found. Check the paths in Settings."
     return " ".join(errors)
 
 
-def combined_history(db, live_days):
+def read_events(key, path):
+    records = []
+    matched = False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        for spec in HISTORY_SOURCES[key].tables:
+            columns = {row[1].lower(): row[1] for row in db.execute(f"PRAGMA table_info({spec.table})")}
+
+            def column(*names):
+                return next((f'"{columns[name.lower()]}"' for name in names if name.lower() in columns), "NULL")
+
+            stamp = column(spec.timestamp)
+            event_type = column(spec.event_column, "kind")
+            if stamp == "NULL" or (spec.event_types and event_type == "NULL"):
+                continue
+            matched = True
+            modifiers = ",'unixepoch','localtime'" if spec.epoch_ms else "" if spec.local_timestamp else ",'localtime'"
+            stamp = f"strftime('%Y-%m-%dT%H:%M:%f',{stamp}{'/1000.0' if spec.epoch_ms else ''}{modifiers})"
+            world = spec.label in {"World visits", "World join observations"}
+            identity = column("world_id", "WorldId") if world else column("user_id", "UserId", "video_id", "video_url")
+            label = (column(spec.world_column, "world_name") if world else
+                     column("display_name", "user_name", "video_name"))
+            instance = column("location", "instance_id") if world else "NULL"
+            payload = column("payload_json", "data")
+            where = ""
+            if spec.event_types:
+                where = f"WHERE {event_type} IN (" + ",".join("?" for _ in spec.event_types) + ")"
+            elif key == "nexus" and spec.table == "presence":
+                # Nexus also has the underlying player join events.
+                continue
+            for at, entity, name, location, raw_kind, data in db.execute(
+                f"SELECT {stamp}, {identity}, {label}, {instance}, {event_type}, {payload} FROM {spec.table} {where}",
+                spec.event_types,
+            ):
+                if not at or not 2 <= int(at[:4]) <= 9998:
+                    continue
+                entity, name, location = (str(value or "") for value in (entity, name, location))
+                raw_kind = str(raw_kind or "").lower()
+                kind = "visit" if world else spec.label
+                if key == "vrclog" and data:
+                    try:
+                        payload_data = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    detail = payload_data.get("world" if world else "player") if isinstance(payload_data, dict) else {}
+                    detail = detail if isinstance(detail, dict) else {}
+                    entity = str(detail.get("id") or entity)
+                    name = str(detail.get("name") or detail.get("display_name") or name)
+                    location = str(detail.get("instance_id") or location)
+                if not world:
+                    if raw_kind in {"onplayerjoined", "join", "player.joined", "first_meet", "meet_again"} or spec.label in {"Player sessions", "Player encounters"}:
+                        kind = "joined"
+                    elif raw_kind in {"onplayerleft", "leave", "player.left"}:
+                        kind = "left"
+                    elif raw_kind == "avatar" and isinstance(data, str):
+                        kind, name, location = "avatar-switch", data, name
+                    elif raw_kind in {"muted", "unmuted"}:
+                        kind = raw_kind
+                    elif spec.label == "Video events" or raw_kind == "video":
+                        kind = "Video events"
+                        entity = entity or str(data or "")
+                    elif isinstance(data, str):
+                        entity = entity or hashlib.sha256(data.encode()).hexdigest()
+                if world and location:
+                    world_id, separator, tail = location.partition(":")
+                    if separator:
+                        entity = entity or world_id
+                        location = tail
+                    location = location.split("~", 1)[0]
+                records.append((at, kind, entity, name, location, 1))
+    if not matched:
+        raise ValueError("No supported activity tables were found.")
+    return records
+
+
+def distinct_events(rows):
+    """Match nearby observations one-to-one across sources, never within one source."""
+    indexed = defaultdict(deque)
+    events = []
+    for source, stamp, kind, entity, label, context, amount in sorted(rows, key=lambda row: (row[1], row[0])):
+        time = datetime.fromisoformat(stamp)
+        identity = entity.casefold()
+        name = label.strip().casefold() if label != entity else ""
+        aliases = [(kind, prefix, value) for prefix, value in (("id", identity), ("name", name)) if value]
+        candidates = {}
+        for alias in aliases:
+            bucket = indexed[alias]
+            while bucket and (time - bucket[0][0]).total_seconds() > 5:
+                bucket.popleft()
+            for _, event in bucket:
+                exact_record = time == event["time"] and identity and identity == event["identity"] and context == event["context"]
+                if ((time - event["time"]).total_seconds() <= 5
+                        and (source not in event["sources"] or exact_record) and amount == event["amount"]
+                        and (not identity or not event["identity"] or identity == event["identity"])
+                        and (not context or not event["context"] or context.casefold() == event["context"].casefold())):
+                    candidates[id(event)] = event
+        if candidates:
+            event = min(candidates.values(), key=lambda item: abs((time - item["time"]).total_seconds()))
+            event["identity"] = event["identity"] or identity
+            event["context"] = event["context"] or context
+            if name and not event["named"]:
+                event["label"] = label
+                event["named"] = True
+        else:
+            event = dict(time=time, stamp=stamp, kind=kind, identity=identity, label=label or entity,
+                         context=context, amount=amount, sources=set(), named=bool(name))
+            events.append(event)
+        event["sources"].add(source)
+        for alias in aliases:
+            bucket = indexed[alias]
+            if not any(existing is event for _, existing in bucket):
+                bucket.append((event["time"], event))
+    return events
+
+
+def combined_history(db, live_events):
     days = {}
-    for day, payload in db.execute("SELECT day, payload FROM companion_days"):
+    for day, payload in db.execute("""
+        SELECT day, payload FROM companion_days AS old
+        WHERE NOT EXISTS (SELECT 1 FROM rewind_events AS current
+                          WHERE current.source=old.source AND current.stamp >= old.day
+                            AND current.stamp < old.day || 'Z')
+    """):
         value = json.loads(payload)
         counts, worlds = days.setdefault(day, (Counter(), Counter()))
         counts |= Counter(value["counts"])
         worlds |= Counter(dict(value["worlds"]))
-    for day, (live_counts, live_worlds) in live_days.items():
-        counts, worlds = days.setdefault(day, (Counter(), Counter()))
-        counts |= live_counts
-        worlds |= live_worlds
+    actual = {}
+    extras = defaultdict(lambda: (Counter(), Counter(), Counter(), Counter()))
+    self_names = {label.casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
+    metrics = {"visit": "World visits", "joined": "Player events", "left": "Player events",
+               "avatar-switch": "Avatar switches", "muted": "Mutes", "unmuted": "Unmutes",
+               "avatar-download": "Avatar downloads", "world-download": "World downloads"}
+    stored = list(db.execute("SELECT source, stamp, kind, identity, label, instance, amount FROM rewind_events"))
+    for event in distinct_events(stored + list(live_events)):
+        day = event["stamp"][:10]
+        kind, label = event["kind"], event["label"]
+        counts, worlds = actual.setdefault(day, (Counter(), Counter()))
+        people, avatars, own_avatars, downloads = extras[day]
+        counts[metrics.get(kind, kind)] += 1
+        if kind == "visit" and label:
+            worlds[label] += 1
+        elif kind == "joined" and label:
+            people[label] += 1
+        elif kind == "avatar-switch" and label:
+            avatars[label] += 1
+            if event["context"].casefold() in self_names:
+                own_avatars[label] += 1
+        elif kind in {"avatar-download", "world-download"}:
+            downloads[kind] += event["amount"]
+    for day, (counts, worlds) in actual.items():
+        legacy_counts, legacy_worlds = days.setdefault(day, (Counter(), Counter()))
+        days[day] = legacy_counts | counts, legacy_worlds | worlds
     periods = {}
     for day, (counts, worlds) in days.items():
         counts["World visits"] = max(counts.get("World visits", 0), worlds.total())
         for key in recap_periods(date.fromisoformat(day)):
-            totals, ranking, calendar = periods.setdefault(key, (Counter(), Counter(), {}))
+            totals, ranking, calendar, people, avatars, own_avatars, downloads, details = periods.setdefault(
+                key, (Counter(), Counter(), {}, Counter(), Counter(), Counter(), Counter(), {}))
             totals.update(counts)
             ranking.update(worlds)
             calendar[day] = counts.total()
+            for target, values in zip((people, avatars, own_avatars, downloads), extras[day]):
+                target.update(values)
+            details[day] = dict(counts)
     return {
         key: {"combined": {"counts": {**counts, "Active days": len(calendar)},
-                            "worlds": worlds.most_common(20), "calendar": calendar}}
-        for key, (counts, worlds, calendar) in periods.items()
+                            "worlds": worlds.most_common(20), "calendar": calendar, "people": people.most_common(10),
+                            "avatars": avatars.most_common(10), "own_avatars": own_avatars.most_common(10),
+                            "downloads": dict(downloads), "days": details}}
+        for key, (counts, worlds, calendar, people, avatars, own_avatars, downloads, details) in periods.items()
     }
