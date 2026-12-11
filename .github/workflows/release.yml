@@ -33,9 +33,21 @@ jobs:
           exit 0
       - if: steps.release.outputs.publish == 'true'
         run: ./build.ps1
+      - name: Build per-user setup
+        if: steps.release.outputs.publish == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $compiler "/DAppVersion=$($env:RELEASE_TAG.TrimStart('v'))" setup.iss
+          exit $LASTEXITCODE
       - name: Publish release
         if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
-        run: gh release create "$env:RELEASE_TAG" dist/VRCRewind.exe --target "$env:GITHUB_SHA" --generate-notes
+        run: gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe dist/VRCRewind.exe --target "$env:GITHUB_SHA" --generate-notes

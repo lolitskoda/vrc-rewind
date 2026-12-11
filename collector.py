@@ -3,7 +3,7 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 DEFAULT_LOGS = Path.home() / "AppData/LocalLow/VRChat/VRChat"
@@ -84,17 +84,26 @@ def collect(db, folder):
     return len(files)
 
 
-def live_data(db, year=None):
+def period_starts(day):
+    return {
+        "Weekly": (day - timedelta(days=day.weekday())).isoformat(),
+        "Monthly": day.replace(day=1).isoformat(),
+        "Yearly": day.replace(month=1, day=1).isoformat(),
+    }
+
+
+def live_data(db, include_recaps=False):
     events = db.execute("SELECT file, stamp, kind, key, label FROM events ORDER BY file, offset")
     rows = defaultdict(list)
     for file, stamp, kind, key, label in events:
         rows[file].append((stamp, kind, key, label))
     names, visits, people, days, recent = {}, [], {}, set(), []
+    periods = {}
+    periods_by_day = {}
     for events in rows.values():
         own_names = {label for _, kind, _, label in events if kind == "self"}
         world = pending = ""
         for stamp, kind, key, label in events:
-            included = year is None or stamp.startswith(year)
             if kind == "next-name":
                 pending = label
             elif kind == "name" and world:
@@ -103,21 +112,46 @@ def live_data(db, year=None):
                 if pending:
                     names[key] = pending
                 world, pending = key, ""
-                if included:
-                    visits.append(key)
-                    days.add(stamp[:10])
-                    recent.append((stamp, kind, key))
+                visits.append(key)
+                recent.append((stamp, kind, key))
             elif kind == "exit":
                 world = pending = ""
-            elif included and kind in {"joined", "left"} and label not in own_names:
+            elif kind in {"joined", "left"} and label not in own_names:
                 if kind == "joined":
                     people[key] = label
-                days.add(stamp[:10])
                 recent.append((stamp, kind, label))
+            else:
+                continue
+            if kind != "visit" and (kind not in {"joined", "left"} or label in own_names):
+                continue
+            day = stamp[:10]
+            days.add(day)
+            if include_recaps:
+                if day not in periods_by_day:
+                    periods_by_day[day] = period_starts(date.fromisoformat(day))
+                for key_period in periods_by_day[day].items():
+                    if key_period not in periods:
+                        periods[key_period] = (Counter(), set(), Counter())
+                    world_counts, players, calendar = periods[key_period]
+                    calendar[day] += 1
+                    if kind == "visit":
+                        world_counts[key] += 1
+                    if kind == "joined":
+                        players.add(key)
     worlds = Counter(visits)
     recent = [(stamp, kind, names.get(label, label) if kind == "visit" else label)
               for stamp, kind, label in sorted(recent, reverse=True)[:150]]
-    return len(visits), len(worlds), len(people), len(days), [(names.get(key, key), count) for key, count in worlds.most_common(20)], recent
+    summary = (len(visits), len(worlds), len(people), len(days),
+               [(names.get(key, key), count) for key, count in worlds.most_common(20)], recent)
+    if not include_recaps:
+        return summary
+    recaps = {
+        period: (world_counts.total(), len(world_counts), len(players), len(calendar),
+                 [(names.get(key, key), count) for key, count in world_counts.most_common(20)],
+                 dict(calendar))
+        for period, (world_counts, players, calendar) in periods.items()
+    }
+    return summary, recaps
 
 
 def vrcx_data(path):
@@ -134,12 +168,17 @@ def vrcx_data(path):
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             if "created_at" not in columns:
                 continue
-            year = "strftime('%Y', created_at, 'localtime')"
-            for yr, count in db.execute(f"SELECT {year}, count(*) FROM {table} GROUP BY 1"):
-                if yr:
-                    result.setdefault(yr, {"counts": {}, "worlds": []})["counts"][label] = count
-            if table == "gamelog_location" and "world_name" in columns:
-                for yr, name, count in db.execute(f"SELECT {year}, world_name, count(*) FROM {table} WHERE trim(world_name) <> '' GROUP BY 1,2 ORDER BY 1,3 DESC"):
-                    if yr and len(result[yr]["worlds"]) < 20:
-                        result[yr]["worlds"].append((name, count))
+            expressions = {
+                "Weekly": "date(created_at, 'localtime', 'weekday 0', '-6 days')",
+                "Monthly": "date(created_at, 'localtime', 'start of month')",
+                "Yearly": "date(created_at, 'localtime', 'start of year')",
+            }
+            for period, start in expressions.items():
+                for day, count in db.execute(f"SELECT {start}, count(*) FROM {table} GROUP BY 1"):
+                    if day:
+                        result.setdefault((period, day), {"counts": {}, "worlds": []})["counts"][label] = count
+                if table == "gamelog_location" and "world_name" in columns:
+                    for day, name, count in db.execute(f"SELECT {start}, world_name, count(*) FROM {table} WHERE trim(world_name) <> '' GROUP BY 1,2 ORDER BY 1,3 DESC"):
+                        if day and len(result[(period, day)]["worlds"]) < 20:
+                            result[(period, day)]["worlds"].append((name, count))
     return result

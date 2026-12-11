@@ -1,4 +1,6 @@
 import ctypes
+from datetime import date, timedelta
+from io import BytesIO
 import base64
 import hashlib
 import json
@@ -12,26 +14,35 @@ import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
 import webbrowser
 import winreg
 from contextlib import closing
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-import pystray
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
 from PIL import Image, ImageDraw
 
-from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, vrcx_data
+from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
+from report import activity_bins, save_report
 
-VERSION = (0, 2, 0)
+VERSION = (0, 3, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
+REPORTS = DATA / "rewinds"
 STARTUP = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_CHANNEL = "VRCRewind-" + hashlib.sha256(os.path.normcase(str(DATA)).encode()).hexdigest()[:24]
 UPDATE_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $exe = $env:VRC_REWIND_UPDATE_EXE
@@ -120,136 +131,395 @@ def autostart(enabled):
                 pass
 
 
-class App:
+STYLE = """
+QWidget { color: #f2f3ff; font: 14px 'Segoe UI'; }
+QMainWindow, QWidget#surface, QWidget#page { background: #11111c; }
+QWidget#rail { background: #171727; border-right: 1px solid #292941; }
+QFrame#panel { background: #1c1b2d; border: 1px solid #32314b; border-radius: 14px; }
+QFrame#hero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #3c2b65,stop:1 #222847);
+              border: 1px solid #514377; border-radius: 18px; }
+QLabel#title { font-size: 35px; font-weight: 700; }
+QLabel#heading { font-size: 19px; font-weight: 650; }
+QLabel#metric { color: #c8b5ff; font-size: 29px; font-weight: 700; }
+QLabel#muted { color: #b2afc6; }
+QLabel#brand { color: #d1bdff; font-size: 22px; font-weight: 750; }
+QPushButton { background: #302c47; border: 1px solid #403857; border-radius: 8px;
+              padding: 8px 13px; text-align: center; }
+QPushButton:hover { background: #40385d; }
+QPushButton:checked { color: #f8f0ff; background: #514074; border-color: #7866a8; }
+QPushButton#accent { color: #191328; background: #c8b5ff; font-weight: 700; }
+QPushButton#accent:hover { background: #ded0ff; }
+QPushButton#nav { text-align: left; padding: 12px 15px; }
+QLineEdit,QComboBox { background: #161622; border: 1px solid #3b3855; border-radius: 7px;
+                      min-height: 25px; padding: 6px 10px; selection-background-color: #7058a5; }
+QComboBox QAbstractItemView, QMenu { background: #252239; color: #f2f3ff; selection-background-color: #514074; }
+QTableWidget { background: #1c1b2d; alternate-background-color: #222136; border: none;
+               gridline-color: #302e45; selection-background-color: #4d416b; }
+QHeaderView::section { background: #29273e; border: none; padding: 8px; color: #c5bbdc; }
+QScrollArea { border: none; background: transparent; }
+QScrollBar:vertical { background: #1b1a2b; width: 10px; }
+QScrollBar::handle:vertical { background: #51466c; min-height: 30px; border-radius: 4px; }
+QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height: 0; }
+QToolTip { color: #fff; background: #34284c; padding: 4px; }
+"""
+
+
+def label(text, style=""):
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setObjectName(style)
+    return widget
+
+
+def button(text, callback, style=""):
+    widget = QPushButton(text)
+    widget.setObjectName(style)
+    widget.clicked.connect(callback)
+    return widget
+
+
+def section(title, description):
+    view = QWidget()
+    view.setObjectName("page")
+    layout = QVBoxLayout(view)
+    layout.setContentsMargins(28, 23, 28, 23)
+    layout.setSpacing(13)
+    hero = QFrame()
+    hero.setObjectName("hero")
+    hero_layout = QVBoxLayout(hero)
+    hero_layout.setContentsMargins(23, 16, 23, 17)
+    hero_layout.addWidget(label(title, "title"))
+    caption = label(description, "muted")
+    caption.setWordWrap(True)
+    hero_layout.addWidget(caption)
+    layout.addWidget(hero)
+    return view, layout
+
+
+def scroll_view(widget):
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setWidget(widget)
+    return scroll
+
+
+def panel(layout, title):
+    frame = QFrame()
+    frame.setObjectName("panel")
+    inner = QVBoxLayout(frame)
+    inner.setContentsMargins(14, 11, 14, 12)
+    inner.addWidget(label(title, "heading"))
+    layout.addWidget(frame)
+    return inner
+
+
+def make_table(headers, maximum):
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setAlternatingRowColors(True)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(29)
+    for column in range(len(headers)):
+        table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+    table.horizontalHeader().setSectionResizeMode(0 if len(headers) == 2 else 2, QHeaderView.ResizeMode.Stretch)
+    table.setMaximumHeight(maximum)
+    table.setMinimumHeight(min(140, maximum))
+    return table
+
+
+class ActivityBars(QWidget):
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("VRC Rewind")
-        self.root.geometry("970x730")
-        self.root.minsize(750, 600)
-        self.root.configure(bg="#101827")
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), background="#182338", foreground="#edf3ff")
-        style.configure("TButton", padding=(10, 6))
-        style.configure("TNotebook", background="#101827")
-        style.configure("TNotebook.Tab", padding=(15, 8))
-        style.map("TNotebook.Tab", background=[("selected", "#304567")])
-        style.configure("Treeview", background="#182338", fieldbackground="#182338", rowheight=27)
-        style.configure("Treeview.Heading", background="#263653", foreground="#edf3ff")
-        style.configure("TEntry", fieldbackground="#263653", foreground="#edf3ff")
+        super().__init__()
+        self.values = []
+        self.setFixedHeight(60)
+
+    def set_values(self, values):
+        self.values = values
+        self.update()
+
+    def paintEvent(self, _):
+        if not self.values:
+            return
+        painter = QPainter(self)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        width = self.width() / len(self.values)
+        gap = min(3, width * 0.28)
+        maximum = max(self.values) or 1
+        for index, value in enumerate(self.values):
+            height = 3 + value / maximum * 50
+            painter.setBrush(QColor("#ae92ff" if value else "#42385b"))
+            painter.drawRoundedRect(QRectF(index * width, 58 - height, max(1, width - gap), height), 2, 2)
+
+
+class App(QMainWindow):
+    def __init__(self, qt_app):
+        super().__init__()
+        self.qt_app = qt_app
+        self.setWindowTitle("VRC Rewind")
+        self.resize(1110, 780)
+        self.setMinimumSize(820, 600)
         self.queue = queue.Queue()
         self.changed = threading.Event()
+        self.rebuild = threading.Event()
+        self.report_requests = queue.Queue()
         self.stop = threading.Event()
         self.history = {}
+        self.recaps = {}
+        self.generated = set()
         self.checking = False
+        self.period = "Weekly"
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.config = {}
-        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
         self.make_ui()
-        self.tray = pystray.Icon("VRCRewind", icon_image(), "VRC Rewind", pystray.Menu(
-            pystray.MenuItem("Open dashboard", lambda *_: self.queue.put(("show", None)), default=True),
-            pystray.MenuItem("Settings", lambda *_: self.queue.put(("settings", None))),
-            pystray.MenuItem("Quit", lambda *_: self.queue.put(("quit", None))),
-        ))
-        self.tray.run_detached()
+        self.listener = QLocalServer(self)
+        self.listener.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.listener.newConnection.connect(self.reveal_from_shortcut)
+        self.listener.listen(APP_CHANNEL)
+        with BytesIO() as stream:
+            icon_image().save(stream, format="PNG")
+            pixmap = QPixmap()
+            pixmap.loadFromData(stream.getvalue())
+        icon = QIcon(pixmap)
+        self.setWindowIcon(icon)
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("VRC Rewind")
+        menu = QMenu(self)
+        menu.addAction("Open dashboard", lambda: self.show_page(0, True))
+        menu.addAction("Rewinds", lambda: self.show_page(1, True))
+        menu.addAction("Settings", lambda: self.show_page(2, True))
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.tray_activated)
+        self.tray.show()
         if not self.config:
-            self.tabs.select(self.settings)
-        elif "--background" in sys.argv:
-            self.root.withdraw()
+            self.show_page(2)
+        elif self.config.get("startup") and not os.getenv("VRC_REWIND_DATA"):
+            try:
+                autostart(True)
+            except OSError:
+                logging.exception("Could not refresh Windows startup entry")
+        if not self.config or "--background" not in sys.argv:
+            self.show()
         threading.Thread(target=self.worker, daemon=True).start()
-        self.root.after(250, self.pump)
-        if "--skip-update" not in sys.argv:
-            self.root.after(1800, self.periodic_update)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.pump)
+        self.timer.start(200)
+        if "--skip-update" not in sys.argv and "--smoke-test" not in sys.argv:
+            QTimer.singleShot(1800, self.periodic_update)
 
     def make_ui(self):
-        tk.Label(self.root, text="VRC Rewind", font=("Segoe UI Semibold", 30), bg="#101827",
-                 fg="#66e9c2", anchor="w").pack(fill="x", padx=22, pady=(12, 3))
-        self.status = ttk.Label(self.root, text="Choose where VRChat writes its logs.", wraplength=690)
-        self.status.pack(fill="x", padx=22, pady=(0, 12))
-        self.tabs = ttk.Notebook(self.root)
-        self.tabs.pack(fill="both", expand=True, padx=22, pady=(0, 20))
-        live = ttk.Frame(self.tabs, padding=14)
-        archive = ttk.Frame(self.tabs, padding=14)
-        self.settings = ttk.Frame(self.tabs, padding=18)
-        self.tabs.add(live, text="Live activity")
-        self.tabs.add(archive, text="Yearly rewinds")
-        self.tabs.add(self.settings, text="Settings")
-        self.cards = ttk.Label(live, text="Waiting for activity", font=("Segoe UI Semibold", 13))
-        self.cards.pack(anchor="w", pady=(0, 10))
-        ttk.Label(live, text="Top worlds by visits").pack(anchor="w")
-        self.worlds = self.table(live, (("World", 500), ("Visits", 100)), 5)
-        ttk.Label(live, text="Recent activity").pack(anchor="w", pady=(10, 0))
-        self.activity = self.table(live, (("Time", 170), ("Event", 120), ("World or player", 390)), 12, True)
-        self.year = tk.StringVar()
-        self.years = ttk.Combobox(archive, textvariable=self.year, state="readonly", width=12)
-        self.years.pack(anchor="w")
-        self.years.bind("<<ComboboxSelected>>", lambda _: self.render_archive())
-        self.coverage = ttk.Label(archive, text="Connect a VRCX database in Settings to see its yearly rewinds.",
-                                  wraplength=690, justify="left")
-        self.coverage.pack(anchor="w", pady=12)
-        self.year_worlds = self.table(archive, (("World", 520), ("Visits", 100)), 15, True)
-        self.logs = tk.StringVar(value=self.config.get("logs", str(DEFAULT_LOGS)))
-        self.vrcx = tk.StringVar(value=self.config.get("vrcx", str(DEFAULT_VRCX)))
-        self.startup = tk.BooleanVar(value=self.config.get("startup", True))
-        self.updates = tk.BooleanVar(value=self.config.get("updates", True))
-        ttk.Label(self.settings, text="Data sources", font=("Segoe UI Semibold", 18)).pack(anchor="w")
-        self.path_field("VRChat log folder", self.logs, self.pick_logs)
-        self.path_field("VRCX database (optional)", self.vrcx, self.pick_vrcx)
-        ttk.Label(self.settings, text="Select the folder containing output_log files and the VRCX.sqlite3 file. "
-                  "Clear the VRCX field to skip it. Activity stays on this PC.", wraplength=650).pack(anchor="w", pady=8)
-        ttk.Checkbutton(self.settings, text="Start in the tray when I sign in to Windows", variable=self.startup).pack(anchor="w", pady=4)
-        ttk.Checkbutton(self.settings, text="Automatically install updates from GitHub", variable=self.updates).pack(anchor="w", pady=4)
-        ttk.Button(self.settings, text="Save and start collecting", command=self.save).pack(anchor="w", pady=12)
-        ttk.Button(self.settings, text="Check for updates", command=lambda: self.check_updates(True)).pack(anchor="w")
-        self.update_label = ttk.Button(self.settings, text="Open GitHub releases", command=lambda: webbrowser.open(RELEASES))
-        self.update_label.pack(anchor="w", pady=8)
+        surface = QWidget()
+        surface.setObjectName("surface")
+        self.setCentralWidget(surface)
+        layout = QHBoxLayout(surface)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        rail = QWidget()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(180)
+        navigation = QVBoxLayout(rail)
+        navigation.setContentsMargins(13, 25, 13, 18)
+        navigation.addWidget(label("VRC Rewind", "brand"))
+        navigation.addSpacing(22)
+        self.navigation = []
+        nav_group = QButtonGroup(self)
+        for index, title in enumerate(("Live activity", "Rewinds", "Settings")):
+            item = button(title, lambda checked=False, page=index: self.show_page(page), "nav")
+            item.setCheckable(True)
+            nav_group.addButton(item)
+            navigation.addWidget(item)
+            self.navigation.append(item)
+        navigation.addStretch()
+        privacy = label("Activity stays\non this PC", "muted")
+        navigation.addWidget(privacy)
+        self.pages = QStackedWidget()
+        layout.addWidget(rail)
+        layout.addWidget(self.pages, 1)
+        self.make_live()
+        self.make_recaps()
+        self.make_settings()
+        self.show_page(0)
 
-    def table(self, parent, columns, height, expand=False):
-        frame = ttk.Frame(parent)
-        frame.pack(fill="both" if expand else "x", expand=expand)
-        names = [name for name, _ in columns]
-        table = ttk.Treeview(frame, columns=names, show="headings", height=height)
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
-        table.configure(yscrollcommand=scroll.set)
-        for name, width in columns:
-            table.heading(name, text=name)
-            table.column(name, width=width)
-        scroll.pack(side="right", fill="y")
-        table.pack(side="left", fill="both", expand=True)
-        return table
+    def make_live(self):
+        view, content = section("Live activity", "World visits and players seen in your VRChat logs.")
+        self.status = label("Choose your VRChat log folder in Settings.", "muted")
+        self.status.setWordWrap(True)
+        content.addWidget(self.status)
+        self.live_stats = self.metrics(content)
+        world_panel = panel(content, "Most visited worlds")
+        self.worlds = make_table(("World", "Visits"), 170)
+        world_panel.addWidget(self.worlds)
+        activity_panel = panel(content, "Activity timeline")
+        self.activity = make_table(("Local time", "Event", "World or player"), 355)
+        activity_panel.addWidget(self.activity)
+        content.addStretch()
+        self.pages.addWidget(scroll_view(view))
 
-    def path_field(self, label, variable, command):
-        ttk.Label(self.settings, text=label).pack(anchor="w", pady=(12, 3))
-        row = ttk.Frame(self.settings)
-        row.pack(fill="x")
-        ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Browse…", command=command).pack(side="left", padx=(8, 0))
+    def metrics(self, content):
+        row = QHBoxLayout()
+        fields = []
+        for name in ("Visits", "Worlds", "Players seen", "Active days"):
+            frame = QFrame()
+            frame.setObjectName("panel")
+            tile = QVBoxLayout(frame)
+            tile.setContentsMargins(13, 8, 13, 9)
+            value = label("—", "metric")
+            tile.addWidget(value)
+            tile.addWidget(label(name, "muted"))
+            row.addWidget(frame, 1)
+            fields.append(value)
+        content.addLayout(row)
+        return fields
+
+    def make_recaps(self):
+        view, content = section("Rewinds", "Browse the weeks, months, and years you’ve recorded.")
+        controls = QHBoxLayout()
+        group = QButtonGroup(self)
+        for period in ("Weekly", "Monthly", "Yearly"):
+            item = button(period, lambda checked=False, value=period: self.select_period(value))
+            item.setCheckable(True)
+            item.setChecked(period == self.period)
+            group.addButton(item)
+            controls.addWidget(item)
+        controls.addStretch()
+        self.recap_date = QComboBox()
+        self.recap_date.setMinimumWidth(205)
+        self.recap_date.currentIndexChanged.connect(self.render_archive)
+        controls.addWidget(self.recap_date)
+        content.addLayout(controls)
+        self.empty = QFrame()
+        self.empty.setObjectName("panel")
+        empty_layout = QVBoxLayout(self.empty)
+        empty_layout.setContentsMargins(15, 13, 15, 13)
+        self.empty_text = label("No activity recorded for this period.", "muted")
+        self.empty_text.setWordWrap(True)
+        empty_layout.addWidget(self.empty_text)
+        empty_layout.addWidget(button("Generate rewind", self.generate_rewind, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
+        content.addWidget(self.empty)
+        self.open_report = button("Open HTML report", self.generate_rewind)
+        content.addWidget(self.open_report, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.recap_live = QWidget()
+        recap_layout = QVBoxLayout(self.recap_live)
+        recap_layout.setContentsMargins(0, 0, 0, 0)
+        self.recap_stats = self.metrics(recap_layout)
+        activity_panel = panel(recap_layout, "Recorded activity by day")
+        self.bars = ActivityBars()
+        activity_panel.addWidget(self.bars)
+        world_panel = panel(recap_layout, "Worlds from VRChat logs")
+        self.recap_worlds = make_table(("World", "Visits"), 175)
+        world_panel.addWidget(self.recap_worlds)
+        content.addWidget(self.recap_live)
+        self.recap_vrcx = QWidget()
+        vh = QVBoxLayout(self.recap_vrcx)
+        vh.setContentsMargins(0, 0, 0, 0)
+        history_panel = panel(vh, "VRCX history")
+        self.coverage = label("", "muted")
+        self.coverage.setWordWrap(True)
+        history_panel.addWidget(self.coverage)
+        self.archive_worlds = make_table(("World", "Visits"), 175)
+        history_panel.addWidget(self.archive_worlds)
+        content.addWidget(self.recap_vrcx)
+        content.addStretch()
+        self.pages.addWidget(scroll_view(view))
+        self.refresh_dates()
+
+    def make_settings(self):
+        view, content = section("Settings", "Choose local data sources and how Rewind runs.")
+        sources = panel(content, "Data sources")
+        self.logs = QLineEdit(self.config.get("logs", str(DEFAULT_LOGS)))
+        self.vrcx = QLineEdit(self.config.get("vrcx", str(DEFAULT_VRCX)))
+        for title, field, browse in [
+            ("VRChat log folder", self.logs, self.pick_logs),
+            ("VRCX database (optional)", self.vrcx, self.pick_vrcx),
+        ]:
+            sources.addWidget(label(title, "muted"))
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            row.addWidget(button("Browse…", browse))
+            sources.addLayout(row)
+        hint = label("Choose the folder with output_log files. Leave VRCX blank to use VRChat logs alone.", "muted")
+        hint.setWordWrap(True)
+        sources.addWidget(hint)
+        behavior = panel(content, "Startup and updates")
+        self.startup = QCheckBox("Start in the tray when I sign in to Windows")
+        self.startup.setChecked(self.config.get("startup", True))
+        self.updates = QCheckBox("Automatically install updates from GitHub")
+        self.updates.setChecked(self.config.get("updates", True))
+        behavior.addWidget(self.startup)
+        behavior.addWidget(self.updates)
+        actions = QHBoxLayout()
+        actions.addWidget(button("Save settings", self.save, "accent"))
+        actions.addWidget(button("Check for updates", lambda: self.check_updates(True)))
+        self.update_label = button("GitHub releases", lambda: webbrowser.open(RELEASES))
+        actions.addWidget(self.update_label)
+        actions.addStretch()
+        content.addLayout(actions)
+        content.addStretch()
+        self.pages.addWidget(scroll_view(view))
+
+    def show_page(self, index, reveal=False):
+        self.pages.setCurrentIndex(index)
+        self.navigation[index].setChecked(True)
+        if reveal:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_page(self.pages.currentIndex(), True)
+
+    def reveal_from_shortcut(self):
+        connection = self.listener.nextPendingConnection()
+        if connection:
+            connection.disconnectFromServer()
+            connection.deleteLater()
+        self.show_page(self.pages.currentIndex(), True)
+
+    def closeEvent(self, event):
+        if self.tray.isVisible():
+            self.hide()
+            event.ignore()
+        else:
+            self.quit()
+            event.accept()
+
+    def quit(self):
+        self.stop.set()
+        self.changed.set()
+        self.tray.hide()
+        self.qt_app.quit()
 
     def pick_logs(self):
-        selected = filedialog.askdirectory(parent=self.root, title="Choose the VRChat log folder")
+        selected = QFileDialog.getExistingDirectory(self, "Choose the VRChat log folder", self.logs.text())
         if selected:
-            self.logs.set(selected)
+            self.logs.setText(selected)
 
     def pick_vrcx(self):
-        selected = filedialog.askopenfilename(parent=self.root, title="Choose VRCX.sqlite3",
-                                              filetypes=[("SQLite database", "*.sqlite3"), ("All files", "*.*")])
+        selected, _ = QFileDialog.getOpenFileName(self, "Choose VRCX.sqlite3", self.vrcx.text(),
+                                                  "SQLite databases (*.sqlite3);;All files (*)")
         if selected:
-            self.vrcx.set(selected)
+            self.vrcx.setText(selected)
 
     def save(self):
-        logs = Path(self.logs.get().strip() or DEFAULT_LOGS)
-        vrcx = self.vrcx.get().strip()
+        logs = Path(self.logs.text().strip() or DEFAULT_LOGS)
+        vrcx = self.vrcx.text().strip()
         if vrcx and Path(vrcx).is_dir():
             vrcx = str(Path(vrcx) / "VRCX.sqlite3")
         if not logs.is_dir() and logs != DEFAULT_LOGS:
-            messagebox.showerror("VRChat logs", "Choose an existing folder containing VRChat output logs.", parent=self.root)
+            QMessageBox.warning(self, "VRChat logs", "Choose an existing folder for VRChat logs.")
             return
         if vrcx and not Path(vrcx).is_file() and Path(vrcx) != DEFAULT_VRCX:
-            messagebox.showerror("VRCX database", "Choose VRCX.sqlite3 or leave the field blank.", parent=self.root)
+            QMessageBox.warning(self, "VRCX database", "Choose VRCX.sqlite3 or clear the field.")
             return
-        config = dict(logs=str(logs), vrcx=vrcx, startup=self.startup.get(), updates=self.updates.get())
+        config = dict(logs=str(logs), vrcx=vrcx, startup=self.startup.isChecked(), updates=self.updates.isChecked())
         try:
             if not os.getenv("VRC_REWIND_DATA"):
                 autostart(config["startup"])
@@ -257,20 +527,26 @@ class App:
             temp.write_text(json.dumps(config, indent=2), encoding="utf-8")
             temp.replace(CONFIG)
         except OSError as error:
-            messagebox.showerror("Could not save settings", str(error), parent=self.root)
+            QMessageBox.warning(self, "Could not save settings", str(error))
             return
         self.config = config
         self.changed.set()
-        self.tabs.select(0)
+        self.show_page(0)
 
     def worker(self):
         last_config, archive, archive_at, archive_error = None, {}, 0, ""
+        summary, recaps = (0, 0, 0, 0, [], []), {}
+        published = {}
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
+                summary, recaps = live_data(db, include_recaps=True)
                 while not self.stop.is_set():
                     config = self.config
                     if config:
-                        if config is not last_config or time.monotonic() >= archive_at:
+                        rebuild = self.rebuild.is_set()
+                        if rebuild:
+                            self.rebuild.clear()
+                        if rebuild or config is not last_config or time.monotonic() >= archive_at:
                             try:
                                 archive = vrcx_data(Path(config["vrcx"]) if config.get("vrcx") else None)
                                 archive_error = ""
@@ -280,9 +556,24 @@ class App:
                                 archive_error = "VRCX could not be read. Check the database in Settings."
                             last_config, archive_at = config, time.monotonic() + 60
                         try:
+                            before = db.total_changes
                             count = collect(db, Path(config["logs"]))
+                            if rebuild or db.total_changes != before:
+                                summary, recaps = live_data(db, include_recaps=True)
+                            for key in recaps.keys() | archive.keys():
+                                data = recaps.get(key), archive.get(key)
+                                if published.get(key) != data:
+                                    save_report(REPORTS, *key, *data)
+                                    published[key] = data
+                            while not self.report_requests.empty():
+                                key = self.report_requests.get_nowait()
+                                try:
+                                    path = save_report(REPORTS, *key, recaps.get(key), archive.get(key))
+                                    self.queue.put(("report", (key, path)))
+                                except OSError as error:
+                                    self.queue.put(("notice", f"Could not write the HTML report. {error}"))
                             status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                            self.queue.put(("data", (live_data(db), archive, status, archive_error)))
+                            self.queue.put(("data", (summary, recaps, archive, status, archive_error)))
                         except (OSError, sqlite3.Error) as error:
                             self.queue.put(("status", f"Could not read live activity. Retrying. {error}"))
                     self.changed.wait(4)
@@ -290,10 +581,115 @@ class App:
         except sqlite3.Error as error:
             self.queue.put(("status", f"Could not open local activity storage. {error}"))
 
+    @staticmethod
+    def fill(table, rows):
+        snapshot = tuple(tuple(row) for row in rows)
+        if getattr(table, "snapshot", None) == snapshot:
+            return
+        table.setRowCount(len(snapshot))
+        for row, values in enumerate(snapshot):
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(str(value)))
+        table.snapshot = snapshot
+
+    def select_period(self, period):
+        self.period = period
+        self.refresh_dates(keep_date=False)
+
+    def refresh_dates(self, keep_date=True):
+        current = period_starts(date.today())[self.period]
+        selection = self.recap_date.currentData() if keep_date else None
+        available = {stamp for period, stamp in self.recaps.keys() | self.history.keys() if period == self.period}
+        self.recap_date.blockSignals(True)
+        self.recap_date.clear()
+        for stamp in sorted(available | {current}, reverse=True):
+            start = date.fromisoformat(stamp)
+            if self.period == "Weekly":
+                end = start + timedelta(days=6)
+                formatted = f"{start:%b %d} – {end:%b %d, %Y}"
+            elif self.period == "Monthly":
+                formatted = start.strftime("%B %Y")
+            else:
+                formatted = str(start.year)
+            self.recap_date.addItem(formatted + ("  ·  Current" if stamp == current else ""), stamp)
+        self.recap_date.setCurrentIndex(self.recap_date.findData(selection if selection in available else current))
+        self.recap_date.blockSignals(False)
+        self.render_archive()
+
+    def generate_rewind(self):
+        if not self.config:
+            self.show_page(2)
+            return
+        self.report_requests.put((self.period, self.recap_date.currentData()))
+        self.rebuild.set()
+        self.changed.set()
+
+    def render_archive(self, *_):
+        stamp = self.recap_date.currentData()
+        key = self.period, stamp
+        recap = self.recaps.get(key)
+        history = self.history.get(key)
+        generated = key in self.generated
+        self.empty.setVisible(not recap and not history and not generated)
+        self.open_report.setVisible(bool(recap or history or generated))
+        self.recap_live.setVisible(bool(recap or generated))
+        self.recap_vrcx.setVisible(bool(history))
+        if not stamp:
+            return
+        if recap or generated:
+            values = recap or (0, 0, 0, 0, [], {})
+            for field, value in zip(self.recap_stats, values[:4]):
+                field.setText(f"{value:,}")
+            self.fill(self.recap_worlds, values[4])
+            bins = activity_bins(self.period, date.fromisoformat(stamp), values[5])
+            self.bars.set_values([count for _, count in bins])
+            self.bars.setToolTip("Events by week" if self.period == "Yearly" else "Events by day")
+        if history:
+            self.coverage.setText("   ·   ".join(f"{value:,} {name.lower()}" for name, value in history["counts"].items()))
+            self.fill(self.archive_worlds, history["worlds"])
+            self.archive_worlds.setVisible(bool(history["worlds"]))
+
+    def pump(self):
+        while not self.queue.empty():
+            action, value = self.queue.get_nowait()
+            if action == "quit":
+                self.quit()
+                return
+            if action == "data":
+                live, recaps, history, status, archive_error = value
+                self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
+                for field, number in zip(self.live_stats, live[:4]):
+                    field.setText(f"{number:,}")
+                self.fill(self.worlds, live[4])
+                labels = {"visit": "World visit", "joined": "Player joined", "left": "Player left"}
+                self.fill(self.activity, [(stamp.replace("T", " "), labels[kind], title)
+                                          for stamp, kind, title in live[5]])
+                today = date.today()
+                if recaps is not self.recaps or history != self.history or today != getattr(self, "today", None):
+                    self.recaps, self.history, self.today = recaps, history, today
+                    self.refresh_dates()
+            elif action == "status":
+                self.status.setText(value)
+            elif action == "update":
+                self.tray.setToolTip(f"VRC Rewind — {value} available")
+                self.update_label.setText(f"Download {value} on GitHub")
+            elif action == "notice":
+                QMessageBox.information(self, "VRC Rewind", value)
+            elif action == "report":
+                key, path = value
+                self.generated.add(key)
+                self.render_archive()
+                webbrowser.open(path.resolve().as_uri())
+            elif action == "install":
+                self.install(*value)
+            elif action == "update-done":
+                self.checking = False
+
+
     def periodic_update(self):
         if self.config.get("updates", True):
             self.check_updates(False)
-        self.root.after(6 * 60 * 60 * 1000, self.periodic_update)
+        QTimer.singleShot(6 * 60 * 60 * 1000, self.periodic_update)
 
     def check_updates(self, manual):
         if self.checking:
@@ -337,7 +733,7 @@ class App:
             VRC_REWIND_UPDATE_EXE=sys.executable,
             VRC_REWIND_UPDATE_FILE=str(staged),
             VRC_REWIND_UPDATE_PID=str(os.getpid()),
-            VRC_REWIND_UPDATE_BACKGROUND="yes" if self.root.state() == "withdrawn" else "no",
+            VRC_REWIND_UPDATE_BACKGROUND="yes" if not self.isVisible() else "no",
             VRC_REWIND_UPDATE_LOG=str(DATA / "app.log"),
             PYINSTALLER_RESET_ENVIRONMENT="1",
         )
@@ -353,84 +749,29 @@ class App:
             return
         self.queue.put(("quit", None))
 
-    @staticmethod
-    def fill(table, rows):
-        if tuple(tuple(map(str, row)) for row in rows) == tuple(
-            tuple(map(str, table.item(item, "values"))) for item in table.get_children()
-        ):
-            return
-        table.delete(*table.get_children())
-        for row in rows:
-            table.insert("", "end", values=row)
-
-    def render_archive(self):
-        data = self.history.get(self.year.get())
-        if data:
-            self.coverage.configure(text="VRCX history  •  " + "   |   ".join(
-                f"{value:,} {label.lower()}" for label, value in data["counts"].items()))
-        else:
-            self.coverage.configure(text="No VRCX history available. Add a database in Settings.")
-        self.fill(self.year_worlds, data["worlds"] if data else [])
-
-    def pump(self):
-        while not self.queue.empty():
-            action, value = self.queue.get_nowait()
-            if action == "quit":
-                self.stop.set()
-                self.changed.set()
-                self.tray.stop()
-                self.root.destroy()
-                return
-            if action in {"show", "settings"}:
-                self.root.deiconify()
-                self.root.lift()
-                if action == "settings":
-                    self.tabs.select(self.settings)
-            elif action == "data":
-                live, history, status, archive_error = value
-                visits, worlds, people, days, top, recent = live
-                self.status.configure(text=f"{status}  •  Stored on this PC" + (f"  •  {archive_error}" if archive_error else ""))
-                self.cards.configure(text=f"{visits:,} visits    •    {worlds:,} worlds    •    {people:,} players seen    •    {days:,} active days")
-                self.fill(self.worlds, top)
-                self.fill(self.activity, [(stamp.replace("T", " "), {"visit": "World visit", "joined": "Player joined", "left": "Player left"}[kind], label)
-                                          for stamp, kind, label in recent])
-                if self.history != history:
-                    self.history = history
-                    years = sorted(history, reverse=True)
-                    self.years.configure(values=years)
-                    if self.year.get() not in history:
-                        self.year.set(years[0] if years else "")
-                    self.render_archive()
-            elif action == "status":
-                self.status.configure(text=value)
-            elif action == "update":
-                self.tray.title = f"VRC Rewind — {value} available"
-                self.update_label.configure(text=f"Open GitHub to download {value}")
-                if self.root.state() != "withdrawn":
-                    messagebox.showinfo("VRC Rewind update", f"{value} is available on GitHub Releases.", parent=self.root)
-            elif action == "notice":
-                messagebox.showinfo("VRC Rewind updates", value, parent=self.root)
-            elif action == "install":
-                self.install(*value)
-            elif action == "update-done":
-                self.checking = False
-        self.root.after(250, self.pump)
-
-
 if __name__ == "__main__":
     DATA.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=DATA / "app.log", level=logging.WARNING)
-    mutex_name = "Local\\VRCRewind-" + str(DATA).replace("\\", "/")
+    mutex_name = "Local\\" + APP_CHANNEL
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
     kernel.CreateMutexW.restype = ctypes.c_void_p
     mutex = kernel.CreateMutexW(None, False, mutex_name)
-    if ctypes.get_last_error() != 183:
+    if ctypes.get_last_error() == 183:
+        if "--background" not in sys.argv:
+            qt_app = QApplication(sys.argv)
+            client = QLocalSocket()
+            client.connectToServer(APP_CHANNEL)
+            client.waitForConnected(2500)
+    else:
         try:
-            app = App()
+            qt_app = QApplication(sys.argv)
+            qt_app.setQuitOnLastWindowClosed(False)
+            qt_app.setStyleSheet(STYLE)
+            app = App(qt_app)
             if "--smoke-test" in sys.argv:
-                app.root.after(1200, lambda: app.queue.put(("quit", None)))
-            app.root.mainloop()
+                QTimer.singleShot(1200, app.quit)
+            sys.exit(qt_app.exec())
         except Exception:
             logging.exception("VRC Rewind failed")
             raise
