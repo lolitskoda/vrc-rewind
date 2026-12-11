@@ -120,6 +120,9 @@ class DashboardTests(unittest.TestCase):
                     for period, stamp in app.period_starts(day).items():
                         window.select_period(period)
                         self.assertEqual(window.recap_date.currentData(), stamp)
+                        self.assertFalse(window.saved_rewind.isHidden())
+                        self.assertIn("VRCX Test World", window.saved_rewind.toPlainText())
+                        window.view_rewind.click()
                         self.assertEqual(window.archive_source.currentData(), "vrcx")
                         self.assertFalse(window.recap_vrcx.isHidden())
                         self.assertTrue(window.recap_live.isHidden())
@@ -129,6 +132,7 @@ class DashboardTests(unittest.TestCase):
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
                     for period, stamp in app.period_starts(other_day).items():
                         window.select_period(period)
+                        window.view_rewind.click()
                         window.archive_source.setCurrentIndex(window.archive_source.findData("vrcx0"))
                         window.select_history_source()
                         self.assertEqual(window.recap_date.currentData(), stamp)
@@ -153,7 +157,7 @@ class DashboardTests(unittest.TestCase):
                     for source in ("vrcx", "vrcx0"):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
-                        self.assertLess(image.height(), full.height())
+                        self.assertNotEqual(image, full)
                     self.assertEqual(set(sections), {"vrcx", "vrcx0"})
                     self.assertEqual(database.read_bytes(), original)
                 finally:

@@ -1,7 +1,8 @@
 from datetime import date, timedelta
 from html import escape
 
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QTextDocument
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QTextDocument
 
 from history_sources import HISTORY_SOURCES
 from recap_schedule import period_deadline
@@ -37,28 +38,94 @@ def rewind_markup(period, stamp, sections, archived_html=""):
     return f"<body>{headline}{content}</body>"
 
 
-def save_rewind_image(path, period, stamp, sections, theme, archived_html=""):
+def card_document(counts, table, background, accent, width):
     doc = QTextDocument()
-    doc.setDocumentMargin(36)
-    doc.setDefaultFont(QFont("Segoe UI", 13))
+    doc.setDocumentMargin(0)
+    doc.setDefaultFont(QFont("Segoe UI", 11))
     doc.setDefaultStyleSheet(f"""
-        body {{ color: {theme.text}; }}
-        p {{ color: {theme.muted}; }}
-        h1 {{ font-size: 34pt; color: {theme.text}; }}
-        h2 {{ font-size: 22pt; color: {theme.emphasis}; }}
-        td, th {{ padding: 6px 14px; background-color: {theme.panel}; }}
-        th {{ background-color: {theme.control}; }}
+        body {{ color: #f7f4ff; }}
+        p {{ color: #ded8eb; }}
+        td, th {{ padding: 5px 9px; }}
+        th {{ background-color: {QColor(background).lighter(125).name()}; }}
     """)
-    doc.setHtml(rewind_markup(period, stamp, sections, archived_html))
-    doc.setTextWidth(1000)
-    image = QImage(2000, 2 * (int(doc.size().height()) + 1), QImage.Format.Format_RGB32)
+    metrics = "".join(f'<td><b style="font-size:23pt;color:{accent}">{count:,}</b>'
+                      f'<br>{escape(name)}</td>' for name, count in counts)
+    doc.setHtml(f'<body><table width="100%"><tr>{metrics}</tr></table>{table}</body>' if metrics
+                else f"<body>{table}</body>")
+    doc.setTextWidth(width)
+    return doc
+
+
+def save_rewind_image(path, period, stamp, sections, archived_html=""):
+    start = date.fromisoformat(stamp)
+    end = period_deadline(period, start) - timedelta(days=1)
+    sections = list(sections) or [("Saved rewind", (), archived_html or "<p>No recorded activity.</p>")]
+    width, margin, gap, padding = 1040, 28, 16, 24
+    usable = width - 2 * margin
+    top = 374
+    cards = []
+    colors = (("#29243e", "#c2b1ff"), ("#222f3d", "#a8d9ff"), ("#372739", "#f9adc8"))
+    for offset in range(0, len(sections), 2):
+        row = sections[offset:offset + 2]
+        card_width = (usable - gap) // 2 if len(row) == 2 else usable
+        row_cards = []
+        for column, (title, counts, table) in enumerate(row):
+            colors_for_title = {"VRChat activity": ("#202d29", "#c4e884"),
+                                "Worlds from VRChat logs": ("#392732", "#ffa994")}
+            background, accent = colors_for_title.get(title, colors[(offset + column) % len(colors)])
+            doc = card_document(counts, table, background, accent, card_width - 2 * padding)
+            x = margin + column * (card_width + gap)
+            row_cards.append((x, title, background, doc))
+        height = max(int(doc.size().height()) for _, _, _, doc in row_cards) + 84
+        cards.extend((QRectF(x, top, card_width, height), title, background, doc)
+                     for x, title, background, doc in row_cards)
+        top += height + gap
+    image = QImage(2 * width, 2 * (top + margin - gap), QImage.Format.Format_RGB32)
     if image.isNull():
         raise OSError("Could not allocate the rewind image.")
-    image.fill(QColor(theme.surface))
+    image.fill(QColor("#11121a"))
     painter = QPainter(image)
     try:
         painter.scale(2, 2)
-        doc.drawContents(painter)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#f7f4ff"))
+        painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        painter.drawText(margin, 30, "VRC REWIND")
+        hero = QRectF(margin, 52, usable, 304)
+        clip = QPainterPath()
+        clip.addRoundedRect(hero, 14, 14)
+        gradient = QLinearGradient(hero.topLeft(), hero.bottomRight())
+        gradient.setColorAt(0, QColor("#3b1e71"))
+        gradient.setColorAt(0.6, QColor("#28214e"))
+        gradient.setColorAt(1, QColor("#1a1d34"))
+        painter.fillPath(clip, gradient)
+        painter.save()
+        painter.setClipPath(clip)
+        painter.translate(hero.right() - 120, hero.center().y())
+        painter.rotate(-21)
+        painter.setPen(QPen(QColor(169, 158, 255, 68), 1.4))
+        for radius in range(22, 390, 18):
+            painter.drawEllipse(QRectF(-radius, -radius * 0.65, radius * 2, radius * 1.3))
+        painter.restore()
+        painter.setPen(QColor("#f7f4ff"))
+        painter.setFont(QFont("Segoe UI", 50, QFont.Weight.Black))
+        painter.drawText(QRectF(margin + 34, 108, 480, 160),
+                         Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+                         f"Your {dict(Weekly='week', Monthly='month', Yearly='year')[period]}\nin VRChat")
+        painter.setPen(QColor("#e4d9ff"))
+        painter.setFont(QFont("Segoe UI", 13))
+        painter.drawText(margin + 36, 310, f"{start:%b %d, %Y} – {end:%b %d, %Y}")
+        for rect, title, background, doc in cards:
+            painter.setPen(QPen(QColor("#444052"), 1))
+            painter.setBrush(QColor(background))
+            painter.drawRoundedRect(rect, 12, 12)
+            painter.setPen(QColor("#f7f4ff"))
+            painter.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
+            painter.drawText(int(rect.x()) + padding, int(rect.y()) + 41, title)
+            painter.save()
+            painter.translate(rect.x() + padding, rect.y() + 57)
+            doc.drawContents(painter)
+            painter.restore()
     finally:
         painter.end()
     if not image.save(str(path), "PNG"):

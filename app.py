@@ -37,7 +37,7 @@ from report import activity_bins, save_report
 from report_image import image_sections, rewind_markup, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 8)
+VERSION = (1, 0, 9)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -425,6 +425,7 @@ class App(QMainWindow):
         navigation = QVBoxLayout(rail)
         navigation.setContentsMargins(13, 25, 13, 18)
         navigation.addWidget(label("VRC Rewind", "brand"))
+        navigation.addWidget(label(VERSION_TAG, "muted"))
         navigation.addSpacing(22)
         self.navigation = []
         nav_group = QButtonGroup(self)
@@ -523,6 +524,7 @@ class App(QMainWindow):
         self.download_rewind.setMenu(self.download_menu)
         self.view_rewind = QPushButton("View full rewind")
         self.view_rewind.setCheckable(True)
+        self.view_rewind.setChecked(True)
         self.view_rewind.toggled.connect(self.render_archive)
         report_controls = QHBoxLayout()
         report_controls.addWidget(self.view_rewind)
@@ -1025,6 +1027,9 @@ class App(QMainWindow):
 
     def select_period(self, period):
         self.period = period
+        self.view_rewind.blockSignals(True)
+        self.view_rewind.setChecked(True)
+        self.view_rewind.blockSignals(False)
         self.refresh_dates()
 
     def remember_rewind_date(self, *_):
@@ -1141,7 +1146,6 @@ class App(QMainWindow):
 
     def export_rewind(self, key, sections, archived="", *, suffix="", separate=False):
         basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}"
-        theme = THEMES[self.theme]
         try:
             if separate:
                 folder = QFileDialog.getExistingDirectory(self, "Choose a folder for rewind sections")
@@ -1150,7 +1154,7 @@ class App(QMainWindow):
                         path = Path(folder) / f"{basename}-{name}.png"
                         if path.exists() and QMessageBox.question(self, "Replace image", f"Replace {path.name}?") != QMessageBox.StandardButton.Yes:
                             continue
-                        save_rewind_image(path, *key, [section], theme)
+                        save_rewind_image(path, *key, [section])
             else:
                 filename = f"{basename}-{suffix}.png" if suffix else f"{basename}.png"
                 selected, _ = QFileDialog.getSaveFileName(self, "Save rewind image", filename, "PNG image (*.png)")
@@ -1158,7 +1162,7 @@ class App(QMainWindow):
                     path = Path(selected)
                     if path.suffix.lower() != ".png":
                         path = path.with_suffix(".png")
-                    save_rewind_image(path, *key, sections.values(), theme, archived)
+                    save_rewind_image(path, *key, sections.values(), archived)
         except OSError as error:
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
