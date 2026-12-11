@@ -1,6 +1,6 @@
 # VRC Rewind
 
-VRC Rewind is a Windows tray app made with Codex. It turns your local VRChat logs into a live dashboard and offline HTML rewinds. You can add history from companion apps such as VRCX and VRCX-0, and optionally share recorded activity between your own PCs.
+VRC Rewind is a Windows tray app made with Codex. It turns local VRChat logs and companion history into a live dashboard and offline rewinds. You can export PNGs and optionally share recorded activity between your own PCs.
 
 ## Install and configure
 
@@ -23,13 +23,13 @@ Automatic reports use each PC’s local clock.
 | Monthly | First day of the month | The previous calendar month |
 | Yearly | December 2 | January 1 through December 1 |
 
-December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the full report inside **Rewinds**. **Back to summary** opens the dashboard view. **Download PNG** saves the full report, a single section, or each section as a separate image. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Download PNG** saves the full report, a single section, or each section as a separate image. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
-Weekly, Monthly, and Yearly show the same **Companion history** panel. Choose a source to see its counts and top worlds. If that source has no activity for the selected date, switching to it jumps to its latest recorded period. **Refresh history** rereads the configured databases locally. HTML reports include each source with activity in the selected period.
+Weekly, Monthly, and Yearly use the same card layout. **Sync history now** imports configured companion databases immediately. **LAN sync → Sync now** checks the saved connection or shared file.
 
 ## Supported companion databases
 
-Rewind opens companion databases read-only. The Rewinds tab and HTML reports show each companion’s summary separately from VRChat log activity, so overlapping records stay distinguishable. Available metrics depend on the data each companion retained.
+Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves daily summaries in its local activity database. For each day, the combined report keeps the largest count reported for each comparable metric and world, so overlapping data is not added twice. This can undercount separate sessions on the same day when they use the same world or metric. Imported days remain available if a source is moved or removed.
 
 | Companion | Default file or import |
 | --- | --- |

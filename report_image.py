@@ -21,21 +21,17 @@ def image_sections(period, stamp, live, history):
         sections["activity"] = ("VRChat activity", totals, events)
         sections["worlds"] = ("Worlds from VRChat logs", (), world_table(top_worlds))
     for key, summary in (history or {}).items():
+        if key == "combined":
+            rows = "".join(f"<tr><td>{day}</td><td>{count:,}</td></tr>"
+                           for day, count in activity_bins(period, date.fromisoformat(stamp), summary["calendar"]) if count)
+            events = f"<table><tr><th>Date</th><th>Events</th></tr>{rows}</table>" if rows else ""
+            sections["activity"] = ("Activity", summary["counts"].items(), events)
+            if summary["worlds"]:
+                sections["worlds"] = ("Top worlds", (), world_table(summary["worlds"]))
+            continue
         table = world_table(summary["worlds"]) if summary["worlds"] else ""
         sections[key] = (f"{HISTORY_SOURCES[key].name} history", summary["counts"].items(), table)
     return sections
-
-
-def rewind_markup(period, stamp, sections, archived_html=""):
-    start = date.fromisoformat(stamp)
-    end = period_deadline(period, start) - timedelta(days=1)
-    headline = f"<p>VRC REWIND · {period.upper()}</p><h1>{start:%b %d, %Y} – {end:%b %d, %Y}</h1>"
-    body = []
-    for title, counts, table in sections:
-        metrics = " &nbsp; · &nbsp; ".join(f"<b>{count:,}</b> {escape(name.lower())}" for name, count in counts)
-        body.append(f"<h2>{escape(title)}</h2><p>{metrics}</p>{table}")
-    content = "".join(body) or archived_html or "<p>No activity was recorded for this period.</p>"
-    return f"<body>{headline}{content}</body>"
 
 
 def card_document(counts, table, background, accent, width):
@@ -56,7 +52,7 @@ def card_document(counts, table, background, accent, width):
     return doc
 
 
-def save_rewind_image(path, period, stamp, sections, archived_html=""):
+def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2):
     start = date.fromisoformat(stamp)
     end = period_deadline(period, start) - timedelta(days=1)
     sections = list(sections) or [("Saved rewind", (), archived_html or "<p>No recorded activity.</p>")]
@@ -71,7 +67,9 @@ def save_rewind_image(path, period, stamp, sections, archived_html=""):
         row_cards = []
         for column, (title, counts, table) in enumerate(row):
             colors_for_title = {"VRChat activity": ("#202d29", "#c4e884"),
-                                "Worlds from VRChat logs": ("#392732", "#ffa994")}
+                                "Activity": ("#202d29", "#c4e884"),
+                                "Worlds from VRChat logs": ("#392732", "#ffa994"),
+                                "Top worlds": ("#392732", "#ffa994")}
             background, accent = colors_for_title.get(title, colors[(offset + column) % len(colors)])
             doc = card_document(counts, table, background, accent, card_width - 2 * padding)
             x = margin + column * (card_width + gap)
@@ -80,13 +78,13 @@ def save_rewind_image(path, period, stamp, sections, archived_html=""):
         cards.extend((QRectF(x, top, card_width, height), title, background, doc)
                      for x, title, background, doc in row_cards)
         top += height + gap
-    image = QImage(2 * width, 2 * (top + margin - gap), QImage.Format.Format_RGB32)
+    image = QImage(scale * width, scale * (top + margin - gap), QImage.Format.Format_RGB32)
     if image.isNull():
         raise OSError("Could not allocate the rewind image.")
     image.fill(QColor("#11121a"))
     painter = QPainter(image)
     try:
-        painter.scale(2, 2)
+        painter.scale(scale, scale)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QColor("#f7f4ff"))
         painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
@@ -128,5 +126,10 @@ def save_rewind_image(path, period, stamp, sections, archived_html=""):
             painter.restore()
     finally:
         painter.end()
+    return image
+
+
+def save_rewind_image(path, period, stamp, sections, archived_html=""):
+    image = render_rewind_image(period, stamp, sections, archived_html)
     if not image.save(str(path), "PNG"):
         raise OSError(f"Could not save {path.name}.")

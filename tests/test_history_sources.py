@@ -6,7 +6,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from history_sources import HistoryCache, default_source_paths, history_paths, read_history
+from collector import open_store
+from history_sources import combined_history, default_source_paths, history_paths, import_history, read_history
 
 
 class HistorySourcesTests(unittest.TestCase):
@@ -20,6 +21,27 @@ class HistorySourcesTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db:
             db.executescript(script)
         return path
+
+    def test_weekly_import_persists_when_source_is_missing_and_manual_sync_bypasses_schedule(self):
+        path = self.create("VRCX.sqlite3", """
+            CREATE TABLE gamelog_location(created_at, world_name);
+            INSERT INTO gamelog_location VALUES ('2026-11-12T18:00:00Z', 'Original');
+        """)
+        paths = {"vrcx": path}
+        key = "Monthly", "2026-11-01"
+        store = self.root / "activity.sqlite3"
+        with closing(open_store(store)) as db:
+            self.assertFalse(import_history(db, paths, 1))
+            with closing(sqlite3.connect(path)) as source, source:
+                source.execute("INSERT INTO gamelog_location VALUES ('2026-11-13T18:00:00Z', 'Later')")
+            import_history(db, paths, 2)
+            self.assertEqual(combined_history(db, {})[key]["combined"]["counts"]["World visits"], 1)
+            import_history(db, paths, 3, force=True)
+            self.assertEqual(combined_history(db, {})[key]["combined"]["counts"]["World visits"], 2)
+        path.unlink()
+        with closing(open_store(store)) as db:
+            import_history(db, paths, 7 * 86400 + 4)
+            self.assertEqual(combined_history(db, {})[key]["combined"]["counts"]["World visits"], 2)
 
     def test_vrcx_variants_share_the_game_log_schema(self):
         path = self.create("history.sqlite3", """
@@ -128,10 +150,10 @@ class HistorySourcesTests(unittest.TestCase):
         invalid = self.root / "nexus.db"
         invalid.write_bytes(b"unreadable fixture")
         before = good.read_bytes()
-        cache = HistoryCache()
-        data = cache.refresh({"vrcx0": good, "nexus": invalid}, 0)
-        self.assertIn("vrcx0", data[("Yearly", "2026-01-01")])
-        self.assertIn("Nexus needs a readable SQLite export", cache.errors)
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            status = import_history(db, {"vrcx0": good, "nexus": invalid}, 0)
+            data = combined_history(db, {})
+            self.assertEqual(data[("Yearly", "2026-01-01")]["combined"]["worlds"], [("Town", 1)])
+            self.assertIn("Could not import Nexus", status)
         self.assertEqual(good.read_bytes(), before)
         self.assertEqual(invalid.read_bytes(), b"unreadable fixture")
-        self.assertEqual(cache.refresh({"nexus": invalid}, 30), {})

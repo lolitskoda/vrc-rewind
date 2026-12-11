@@ -121,32 +121,17 @@ class DashboardTests(unittest.TestCase):
                         window.select_period(period)
                         self.assertEqual(window.recap_date.currentData(), stamp)
                         self.assertFalse(window.saved_rewind.isHidden())
-                        self.assertIn("VRCX Test World", window.saved_rewind.toPlainText())
-                        window.view_rewind.click()
-                        self.assertEqual(window.archive_source.currentData(), "vrcx")
-                        self.assertFalse(window.recap_vrcx.isHidden())
-                        self.assertTrue(window.recap_live.isHidden())
+                        self.assertFalse(window.saved_rewind.pixmap().isNull())
                         report = reports / f"{period.lower()}-{stamp}.html"
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
                         app.save_report(reports, period, stamp, None, None)
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
                     for period, stamp in app.period_starts(other_day).items():
-                        window.select_period(period)
-                        window.view_rewind.click()
-                        window.archive_source.setCurrentIndex(window.archive_source.findData("vrcx0"))
-                        window.select_history_source()
-                        self.assertEqual(window.recap_date.currentData(), stamp)
-                        self.assertIn("1 world visits", window.coverage.text())
                         report = reports / f"{period.lower()}-{stamp}.html"
                         content = report.read_text(encoding="utf-8")
                         self.assertIn("VRCX-0 Test World", content)
-                        if period == "Yearly":
-                            self.assertIn("VRCX Test World", content)
                     key = "Yearly", app.period_starts(day)["Yearly"]
-                    window.view_rewind.click()
-                    self.assertFalse(window.saved_rewind.isHidden())
-                    self.assertIn("VRCX Test World", window.saved_rewind.toPlainText())
-                    self.assertIn("VRCX-0 Test World", window.saved_rewind.toPlainText())
+                    self.assertEqual(window.history[key]["combined"]["counts"]["World visits"], 2)
                     sections = app.image_sections(*key, None, window.history[key])
                     with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(root / "full.png"), "")):
                         window.download_menu.actions()[0].trigger()
@@ -154,11 +139,11 @@ class DashboardTests(unittest.TestCase):
                         window.download_menu.actions()[1].menu().actions()[0].trigger()
                     full = QImage(str(root / "full.png"))
                     self.assertFalse(full.isNull())
-                    for source in ("vrcx", "vrcx0"):
+                    for source in ("activity", "worlds"):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
                         self.assertNotEqual(image, full)
-                    self.assertEqual(set(sections), {"vrcx", "vrcx0"})
+                    self.assertEqual(set(sections), {"activity", "worlds"})
                     self.assertEqual(database.read_bytes(), original)
                 finally:
                     window.quit()
@@ -184,11 +169,13 @@ class DashboardTests(unittest.TestCase):
                     expected = {"mode": "file", "file": str(journal)}
                     self.assertEqual(json.loads(settings.read_text())["lan"], expected)
                     engine.return_value.configure.assert_called_with(expected)
+                    window.sync_lan_now()
+                    engine.return_value.sync_now.assert_called_once()
                 finally:
                     window.quit()
                     window.deleteLater()
 
-    def test_companion_sources_stay_separate_in_dashboard_and_export(self):
+    def test_companion_sources_merge_duplicate_visits_in_dashboard_and_export(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             year = date.today().year - 1
@@ -196,7 +183,7 @@ class DashboardTests(unittest.TestCase):
             for key, path in paths.items():
                 with closing(sqlite3.connect(path)) as db, db:
                     db.execute("CREATE TABLE gamelog_location(created_at, world_name)")
-                    db.execute("INSERT INTO gamelog_location VALUES (?,?)", (f"{year}-11-16T18:00:00Z", key))
+                    db.execute("INSERT INTO gamelog_location VALUES (?,?)", (f"{year}-11-16T18:00:00Z", "Shared World"))
             settings = root / "settings.json"
             settings.write_text(json.dumps({
                 "logs": str(root), "updates": False, "startup": False,
@@ -215,14 +202,12 @@ class DashboardTests(unittest.TestCase):
                     window.show_page(1)
                     window.select_period("Yearly")
                     window.recap_date.setCurrentIndex(window.recap_date.findData(f"{year}-01-01"))
-                    self.assertEqual(window.archive_source.count(), 2)
-                    for key in paths:
-                        window.archive_source.setCurrentIndex(window.archive_source.findData(key))
-                        self.assertEqual(window.archive_worlds.item(0, 0).text(), key)
-                        self.assertEqual(window.archive_worlds.item(0, 1).text(), "1")
+                    result = window.history[("Yearly", f"{year}-01-01")]["combined"]
+                    self.assertEqual(result["counts"]["World visits"], 1)
+                    self.assertEqual(result["worlds"], [("Shared World", 1)])
                     text = (root / "rewinds" / f"yearly-{year}-01-01.html").read_text(encoding="utf-8")
-                    self.assertIn("VRCX-0 history", text)
-                    self.assertIn("VRCS history", text)
+                    self.assertIn("Combined activity", text)
+                    self.assertIn("Shared World", text)
                 finally:
                     window.quit()
                     window.deleteLater()
@@ -268,7 +253,6 @@ class DashboardTests(unittest.TestCase):
                     for key, theme in app.THEMES.items():
                         window.theme_choice.setCurrentIndex(window.theme_choice.findData(key))
                         self.assertEqual(self.qt.palette().color(QPalette.ColorRole.Window).name(), theme.surface)
-                        self.assertEqual(window.bars.theme, theme)
                         if key != "purple":
                             self.assertEqual(json.loads(settings.read_text()), dict(original, theme=key))
                     engine.return_value.configure.assert_called_once_with(original["lan"])

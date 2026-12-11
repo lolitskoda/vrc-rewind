@@ -40,7 +40,7 @@ def render_report(period, stamp, live, history):
     history_sections = []
     history_links = []
     for key, data in (history or {}).items():
-        name = escape(HISTORY_SOURCES[key].name)
+        name = "Combined activity" if key == "combined" else escape(HISTORY_SOURCES[key].name)
         anchor = f"history-{key}"
         worlds = world_table(data["worlds"]) if "World visits" in data["counts"] else ""
         history_sections.append(f'<section class="companion" id="{anchor}"><h2>{name} history</h2>'
@@ -74,6 +74,11 @@ def render_report(period, stamp, live, history):
         nav += ['<a href="#activity">Activity</a>', '<a href="#worlds">Worlds</a>']
     nav += history_links
     nav.append('<a href="#coverage">Data coverage</a>')
+    coverage = (
+        "Counts come from local VRChat activity and imported companion summaries. Overlapping daily counts use the largest available count for each metric and world."
+        if "combined" in (history or {})
+        else "Counts reflect activity available on this PC, including any records synced from other PCs. VRChat logs and companion databases may overlap. Their totals appear separately."
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · {dates}</title><style>{CSS}</style></head>
@@ -82,7 +87,7 @@ def render_report(period, stamp, live, history):
 <main><header><p>{dates}</p><h1>{title}</h1>{headline}</header>
 {live_section}{''.join(history_sections)}
 <section id="coverage"><h2>Data coverage</h2>
-<p>Counts reflect activity available on this PC, including any records synced from other PCs. VRChat logs and companion databases may overlap. Their totals appear separately.</p>
+<p>{coverage}</p>
 <p>This file works offline and contains no remote assets.</p></section></main></div></body></html>"""
 
 

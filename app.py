@@ -27,17 +27,17 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
-    QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
+    QSizePolicy, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
-from history_sources import HISTORY_SOURCES, HistoryCache, default_source_paths, history_paths
+from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
 from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
-from report import activity_bins, save_report
-from report_image import image_sections, rewind_markup, save_rewind_image
+from report import save_report
+from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 9)
+VERSION = (1, 0, 10)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -297,34 +297,22 @@ def make_table(headers, maximum):
     return table
 
 
-class ActivityBars(QWidget):
-    def __init__(self, theme):
+class RewindPreview(QLabel):
+    def __init__(self):
         super().__init__()
-        self.values = []
-        self.theme = theme
-        self.setFixedHeight(60)
+        self.setScaledContents(True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.aspect = 1.0
+        self.setAccessibleName("Combined rewind report")
 
-    def set_theme(self, theme):
-        self.theme = theme
-        self.update()
+    def set_image(self, image):
+        self.aspect = image.height() / image.width()
+        self.setPixmap(QPixmap.fromImage(image))
+        self.setFixedHeight(round(self.width() * self.aspect))
 
-    def set_values(self, values):
-        self.values = values
-        self.update()
-
-    def paintEvent(self, _):
-        if not self.values:
-            return
-        painter = QPainter(self)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width = self.width() / len(self.values)
-        gap = min(3, width * 0.28)
-        maximum = max(self.values) or 1
-        for index, value in enumerate(self.values):
-            height = 3 + value / maximum * 50
-            painter.setBrush(QColor(self.theme.emphasis if value else self.theme.chart_empty))
-            painter.drawRoundedRect(QRectF(index * width, 58 - height, max(1, width - gap), height), 2, 2)
+    def resizeEvent(self, event):
+        self.setFixedHeight(round(event.size().width() * self.aspect))
+        super().resizeEvent(event)
 
 
 class App(QMainWindow):
@@ -342,7 +330,6 @@ class App(QMainWindow):
         self.report_requests = queue.Queue()
         self.stop = threading.Event()
         self.history = {}
-        self.recaps = {}
         self.generated = set()
         for path in REPORTS.glob("*.html"):
             period, _, stamp = path.stem.partition("-")
@@ -359,8 +346,7 @@ class App(QMainWindow):
         self.setup_update = None
         self.period = "Weekly"
         self.rewind_selections = {}
-        self.rewind_source = None
-        self.rewind_sources = {}
+        self.preview_data = None
         self.ui_ready = False
         self.pending_view = {}
         try:
@@ -522,47 +508,12 @@ class App(QMainWindow):
         self.download_rewind = QPushButton("Download PNG")
         self.download_menu = QMenu(self.download_rewind)
         self.download_rewind.setMenu(self.download_menu)
-        self.view_rewind = QPushButton("View full rewind")
-        self.view_rewind.setCheckable(True)
-        self.view_rewind.setChecked(True)
-        self.view_rewind.toggled.connect(self.render_archive)
         report_controls = QHBoxLayout()
-        report_controls.addWidget(self.view_rewind)
         report_controls.addWidget(self.download_rewind)
+        report_controls.addWidget(button("Sync history now", self.refresh_history))
         report_controls.addStretch()
         content.addLayout(report_controls)
-        self.recap_live = QWidget()
-        recap_layout = QVBoxLayout(self.recap_live)
-        recap_layout.setContentsMargins(0, 0, 0, 0)
-        self.recap_stats = self.metrics(recap_layout)
-        activity_panel = panel(recap_layout, "Recorded activity by day")
-        self.bars = ActivityBars(THEMES[self.theme])
-        activity_panel.addWidget(self.bars)
-        world_panel = panel(recap_layout, "Worlds from VRChat logs")
-        self.recap_worlds = make_table(("World", "Visits"), 175)
-        world_panel.addWidget(self.recap_worlds)
-        self.recap_vrcx = QWidget()
-        vh = QVBoxLayout(self.recap_vrcx)
-        vh.setContentsMargins(0, 0, 0, 0)
-        history_panel = panel(vh, "Companion history")
-        self.archive_source = QComboBox()
-        self.archive_source.currentIndexChanged.connect(self.render_history_source)
-        self.archive_source.activated.connect(self.select_history_source)
-        history_controls = QHBoxLayout()
-        history_controls.addWidget(self.archive_source)
-        history_controls.addWidget(button("Refresh history", self.refresh_history))
-        history_controls.addStretch()
-        history_panel.addLayout(history_controls)
-        self.coverage = label("", "muted")
-        self.coverage.setWordWrap(True)
-        history_panel.addWidget(self.coverage)
-        self.archive_worlds = make_table(("World", "Visits"), 175)
-        history_panel.addWidget(self.archive_worlds)
-        content.addWidget(self.recap_vrcx)
-        content.addWidget(self.recap_live)
-        self.saved_rewind = QTextBrowser()
-        self.saved_rewind.setOpenLinks(False)
-        self.saved_rewind.setMinimumHeight(460)
+        self.saved_rewind = RewindPreview()
         content.addWidget(self.saved_rewind)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
@@ -627,7 +578,6 @@ class App(QMainWindow):
             return
         self.theme = selected
         apply_theme(self.qt_app, THEMES[selected])
-        self.bars.set_theme(THEMES[selected])
         if self.config:
             try:
                 self.write_config(dict(self.config, theme=selected))
@@ -696,7 +646,11 @@ class App(QMainWindow):
         hint.setWordWrap(True)
         files.addWidget(hint)
         connection.addWidget(self.file_box)
-        connection.addWidget(button("Save LAN settings", self.save_lan, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
+        lan_actions = QHBoxLayout()
+        lan_actions.addWidget(button("Save LAN settings", self.save_lan, "accent"))
+        lan_actions.addWidget(button("Sync now", self.sync_lan_now))
+        lan_actions.addStretch()
+        connection.addLayout(lan_actions)
         local_data = panel(content, "What gets shared")
         description = label("Sync shares world visits and player activity. Pairing encrypts the network exchange. "
                             "Each PC keeps a local copy and rebuilds its reports. Raw VRChat logs, companion databases, "
@@ -932,8 +886,8 @@ class App(QMainWindow):
         if self.stop.is_set():
             return
         scanner = LogCollector()
-        history = HistoryCache()
         archive, archive_paths, archive_check = {}, None, 0
+        import_status = ""
         previous_display, last_event = None, None
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         try:
@@ -949,23 +903,17 @@ class App(QMainWindow):
                     rebuild = self.rebuild.is_set()
                     if rebuild:
                         self.rebuild.clear()
-                    paths = history_paths(config, self.history_defaults)
-                    archive_changed = False
-                    if rebuild or paths != archive_paths or now >= archive_check:
-                        configured = config.get("history_sources")
-                        missing_sources = {"vrcx"}
-                        if isinstance(configured, dict):
-                            missing_sources.update(key for key, value in configured.items()
-                                                   if value and paths.get(key) != self.history_defaults.get(key))
-                        fresh = history.refresh(paths, now, force=rebuild, missing_sources=missing_sources)
-                        archive_changed = fresh != archive
-                        if archive_changed:
-                            archive = fresh
-                        archive_paths, archive_check = paths, now + 30
                     if self.stop.is_set():
                         return
                     delay = 12
                     try:
+                        paths = history_paths(config, self.history_defaults)
+                        check_sources = rebuild or paths != archive_paths or now >= archive_check
+                        if check_sources:
+                            import_status = import_history(db, paths, time.time(), force=rebuild)
+                            if rebuild and not import_status:
+                                import_status = "Companion history sync complete."
+                            archive_paths, archive_check = paths, now + 3600
                         before = db.total_changes
                         count = scanner.collect(db, Path(config["logs"]))
                         if db.total_changes != before:
@@ -973,15 +921,20 @@ class App(QMainWindow):
                         newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
                         live_changed = newest != last_event
                         if live_changed:
-                            summary, recaps = live_data(db, include_recaps=True)
+                            summary, live_days = live_data(db, include_daily=True)
                             last_event = newest
                             delay = 4
+                        archive_changed = False
+                        if live_changed or check_sources:
+                            fresh = combined_history(db, live_days)
+                            archive_changed = fresh != archive
+                            archive = fresh
                         if (live_changed or archive_changed or today != last_report_day
                                 or (report_retry is not None and now >= report_retry)):
                             report_retry = None
-                            due = scheduled_periods(today, recaps.keys() | archive.keys())
+                            due = scheduled_periods(today, archive.keys())
                             for key in due:
-                                data = recaps.get(key), archive.get(key)
+                                data = None, archive.get(key)
                                 if published.get(key) != data:
                                     try:
                                         save_report(REPORTS, *key, *data)
@@ -995,14 +948,14 @@ class App(QMainWindow):
                         while not self.report_requests.empty():
                             key = self.report_requests.get_nowait()
                             try:
-                                path = save_report(REPORTS, *key, recaps.get(key), archive.get(key))
+                                path = save_report(REPORTS, *key, None, archive.get(key))
                                 self.dispatch.emit("report", (key, path))
                             except OSError as error:
                                 self.dispatch.emit("notice", f"Could not write the HTML report. {error}")
                         status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                        display = (status, history.errors, today, scheduled)
-                        if live_changed or archive_changed or display != previous_display:
-                            self.dispatch.emit("data", (summary, recaps, archive, status, history.errors, display[3]))
+                        display = (status, import_status, today, scheduled)
+                        if rebuild or live_changed or archive_changed or display != previous_display:
+                            self.dispatch.emit("data", (summary, archive, status, import_status, scheduled))
                         previous_display = display
                     except (OSError, sqlite3.Error) as error:
                         status = f"Could not read live activity. Retrying. {error}"
@@ -1027,35 +980,24 @@ class App(QMainWindow):
 
     def select_period(self, period):
         self.period = period
-        self.view_rewind.blockSignals(True)
-        self.view_rewind.setChecked(True)
-        self.view_rewind.blockSignals(False)
         self.refresh_dates()
 
     def remember_rewind_date(self, *_):
         self.rewind_selections[self.period] = self.recap_date.currentData()
 
     def refresh_history(self):
+        self.history_status.setText("Importing companion history…")
+        self.history_status.show()
         self.rebuild.set()
         self.changed.set()
 
-    def select_history_source(self, *_):
-        self.rewind_source = self.archive_source.currentData()
-        dates = self.rewind_sources.get(self.rewind_source, ())
-        if dates and self.recap_date.currentData() not in dates:
-            self.rewind_selections[self.period] = max(dates)
-            self.refresh_dates()
-        else:
-            self.render_history_source()
+    def sync_lan_now(self):
+        self.lan_status.setText("Checking the saved LAN connection…")
+        self.sync.sync_now()
 
     def refresh_dates(self):
         current = period_starts(date.today())[self.period]
-        self.rewind_sources = {}
-        for (period, stamp), sources in self.history.items():
-            if period == self.period:
-                for source in sources:
-                    self.rewind_sources.setdefault(source, set()).add(stamp)
-        recorded = {stamp for period, stamp in self.recaps.keys() | self.history.keys() if period == self.period}
+        recorded = {stamp for period, stamp in self.history if period == self.period}
         available = recorded | {stamp for period, stamp in self.scheduled | self.generated
                                 if period == self.period} | {current}
         selection = self.rewind_selections.get(self.period)
@@ -1072,10 +1014,7 @@ class App(QMainWindow):
                 formatted = str(start.year)
             self.recap_date.addItem(formatted + ("  ·  Current" if stamp == current else ""), stamp)
         if selection not in available:
-            companion_dates = self.rewind_sources.get(self.rewind_source)
-            if not companion_dates and self.rewind_sources:
-                companion_dates = set().union(*self.rewind_sources.values())
-            selection = max(companion_dates or recorded, default=current)
+            selection = max(recorded, default=current)
         self.recap_date.setCurrentIndex(self.recap_date.findData(selection))
         self.recap_date.blockSignals(False)
         self.render_archive()
@@ -1086,36 +1025,34 @@ class App(QMainWindow):
             return
         key = self.period, self.recap_date.currentData()
         self.report_requests.put(key)
-        if key not in self.recaps and key not in self.history:
-            self.rebuild.set()
         self.changed.set()
 
     def render_archive(self, *_):
         stamp = self.recap_date.currentData()
         key = self.period, stamp
-        recap = self.recaps.get(key)
         history = self.history.get(key)
         generated = key in self.generated or key in self.scheduled
-        show_full = self.view_rewind.isChecked() and bool(recap or history)
-        self.empty.setVisible(not recap and not history and not generated)
-        self.download_rewind.setVisible(bool(recap or history or generated))
-        self.view_rewind.setVisible(bool(recap or history))
-        self.view_rewind.setText("Back to summary" if show_full else "View full rewind")
-        self.recap_live.setVisible(bool(recap) and not show_full)
-        self.recap_vrcx.setVisible(bool(self.rewind_sources) and not show_full)
+        self.empty.setVisible(not history and not generated)
+        self.download_rewind.setVisible(bool(history or generated))
+        self.saved_rewind.setVisible(bool(stamp and (history or generated)))
+        if not stamp:
+            return
         archived = ""
-        if generated and not recap and not history and stamp:
+        if generated and not history:
             try:
                 saved_html = (REPORTS / f"{self.period.lower()}-{stamp}.html").read_text(encoding="utf-8")
                 archived = saved_html.partition("<main>")[2].partition("</main>")[0]
             except (OSError, UnicodeError):
                 pass
-        self.saved_rewind.setVisible(bool(archived or (show_full and (recap or history))))
-        if not stamp:
-            return
-        sections = image_sections(*key, recap, history)
-        if archived or show_full:
-            self.saved_rewind.setHtml(rewind_markup(*key, sections.values(), archived))
+        sections = image_sections(*key, None, history)
+        if history or generated:
+            preview = key, history, archived
+            if preview != self.preview_data:
+                try:
+                    self.saved_rewind.set_image(render_rewind_image(*key, sections.values(), archived, scale=1))
+                    self.preview_data = preview
+                except OSError:
+                    self.saved_rewind.hide()
         self.download_menu.clear()
         self.download_menu.addAction("Full rewind", lambda: self.export_rewind(key, sections, archived))
         if sections:
@@ -1124,25 +1061,6 @@ class App(QMainWindow):
             for name, (title, _, _) in sections.items():
                 individual.addAction(title, lambda checked=False, name=name:
                                      self.export_rewind(key, {name: sections[name]}, suffix=name))
-        if recap:
-            for field, value in zip(self.recap_stats, recap[:4]):
-                field.setText(f"{value:,}")
-            self.fill(self.recap_worlds, recap[4])
-            bins = activity_bins(self.period, date.fromisoformat(stamp), recap[5])
-            self.bars.set_values([count for _, count in bins])
-            self.bars.setToolTip("Events by week" if self.period == "Yearly" else "Events by day")
-        if self.rewind_sources:
-            selected = self.rewind_source
-            if selected not in self.rewind_sources:
-                selected = next(iter(history or self.rewind_sources))
-            self.archive_source.blockSignals(True)
-            self.archive_source.clear()
-            for source, metadata in HISTORY_SOURCES.items():
-                if source in self.rewind_sources:
-                    self.archive_source.addItem(metadata.name, source)
-            self.archive_source.setCurrentIndex(self.archive_source.findData(selected))
-            self.archive_source.blockSignals(False)
-            self.render_history_source()
 
     def export_rewind(self, key, sections, archived="", *, suffix="", separate=False):
         basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}"
@@ -1166,17 +1084,6 @@ class App(QMainWindow):
         except OSError as error:
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
-    def render_history_source(self, *_):
-        period = self.period, self.recap_date.currentData()
-        source = self.history.get(period, {}).get(self.archive_source.currentData())
-        if source:
-            self.coverage.setText("   ·   ".join(f"{value:,} {name.lower()}" for name, value in source["counts"].items()))
-            self.fill(self.archive_worlds, source["worlds"])
-            self.archive_worlds.setVisible(bool(source["worlds"]))
-        else:
-            self.coverage.setText("No activity from this source in the selected period. Choose another date or source.")
-            self.archive_worlds.hide()
-
     def handle_message(self, action, value):
         if not self.ui_ready and action in {"data", "status", "lan-status", "update"}:
             self.pending_view.pop(action, None)
@@ -1186,7 +1093,7 @@ class App(QMainWindow):
             self.quit()
             return
         if action == "data":
-            live, recaps, history, status, archive_error, scheduled = value
+            live, history, status, archive_error, scheduled = value
             self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
             self.history_status.setText(archive_error)
             self.history_status.setVisible(bool(archive_error))
@@ -1197,9 +1104,9 @@ class App(QMainWindow):
             self.fill(self.activity, [(stamp.replace("T", " "), labels[kind], title)
                                       for stamp, kind, title in live[5]])
             today = date.today()
-            if (recaps is not self.recaps or history != self.history or self.scheduled != scheduled
+            if (history != self.history or self.scheduled != scheduled
                     or today != getattr(self, "today", None)):
-                self.recaps, self.history, self.today, self.scheduled = recaps, history, today, scheduled
+                self.history, self.today, self.scheduled = history, today, scheduled
                 self.refresh_dates()
         elif action == "status":
             self.status.setText(value)

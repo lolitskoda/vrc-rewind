@@ -334,6 +334,9 @@ class LanSync:
         self.configuration = configuration
         self.changed.set()
 
+    def sync_now(self):
+        self.changed.set()
+
     def close(self):
         self.stop.set()
         self.changed.set()

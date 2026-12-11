@@ -121,7 +121,7 @@ def history_paths(config, defaults):
     return paths
 
 
-def read_history(key, path):
+def read_history(key, path, *, daily=False):
     result = {}
     world_totals = defaultdict(Counter)
     days = {}
@@ -157,7 +157,7 @@ def read_history(key, path):
                 if day not in days:
                     try:
                         day_value = date.fromisoformat(day)
-                        days[day] = list(recap_periods(day_value)) if 2 <= day_value.year <= 9998 else []
+                        days[day] = ([day] if daily else list(recap_periods(day_value))) if 2 <= day_value.year <= 9998 else []
                     except ValueError:
                         days[day] = []
                 for period in days[day]:
@@ -168,56 +168,58 @@ def read_history(key, path):
     if not matched:
         raise ValueError("No supported activity tables were found.")
     for period, totals in world_totals.items():
-        result[period]["worlds"] = totals.most_common(20)
+        result[period]["worlds"] = totals.most_common(None if daily else 20)
     return result
 
 
-def database_signature(path):
-    markers = []
-    for file in (path, path.with_name(path.name + "-wal")):
+def import_history(db, paths, now, *, force=False):
+    """Import read-only companion summaries once a week per configured source."""
+    errors = []
+    found = False
+    for key, path in paths.items():
+        if path is None:
+            continue
+        previous = db.execute("SELECT path, scanned_at FROM history_imports WHERE source=?", (key,)).fetchone()
+        if not force and previous and previous[0] == str(path) and now - previous[1] < 7 * 86400:
+            continue
         try:
-            stat = file.stat()
-            markers.append((stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size))
-        except FileNotFoundError:
-            markers.append(None)
-    return tuple(markers)
+            exists = path.is_file()
+            found |= exists
+            days = read_history(key, path, daily=True) if exists else {}
+        except (OSError, sqlite3.Error, ValueError):
+            days = {}
+            errors.append(f"Could not import {HISTORY_SOURCES[key].name} history.")
+        with db:
+            for day, value in days.items():
+                db.execute("INSERT OR REPLACE INTO companion_days VALUES (?, ?, ?)",
+                           (key, day, json.dumps(value, ensure_ascii=False)))
+            db.execute("INSERT OR REPLACE INTO history_imports VALUES (?, ?, ?)", (key, str(path), now))
+    if force and not found and not errors:
+        return "No companion databases found. Check the paths in Settings."
+    return " ".join(errors)
 
 
-class HistoryCache:
-    def __init__(self):
-        self.entries = {}
-        self.data = {}
-        self.errors = ""
-
-    def refresh(self, paths, now, force=False, missing_sources=()):
-        entries, errors = {}, []
-        for key, path in paths.items():
-            if path is None:
-                continue
-            previous = self.entries.get(key)
-            source = HISTORY_SOURCES[key].name
-            try:
-                marker = database_signature(path)
-                if marker[0] is None:
-                    if key in missing_sources:
-                        errors.append(f"{source} database file was not found. Check its path in Settings.")
-                    continue
-                if previous and previous[:2] == (path, marker) and now - previous[2] < 1800 and not force:
-                    entries[key] = previous
-                else:
-                    entries[key] = path, marker, now, read_history(key, path)
-                if not entries[key][3]:
-                    errors.append(f"{source} database has no dated activity Rewind can use.")
-            except (OSError, sqlite3.Error, ValueError):
-                errors.append("Nexus needs a readable SQLite export" if key == "nexus" else f"Could not read {source} history")
-                if previous and previous[0] == path:
-                    entries[key] = previous[0], None, previous[2], previous[3]
-        if entries != self.entries:
-            grouped = {}
-            for key, (_, _, _, periods) in entries.items():
-                for period, result in periods.items():
-                    grouped.setdefault(period, {})[key] = result
-            self.data = grouped
-            self.entries = entries
-        self.errors = " · ".join(errors)
-        return self.data
+def combined_history(db, live_days):
+    days = {}
+    for day, payload in db.execute("SELECT day, payload FROM companion_days"):
+        value = json.loads(payload)
+        counts, worlds = days.setdefault(day, (Counter(), Counter()))
+        counts |= Counter(value["counts"])
+        worlds |= Counter(dict(value["worlds"]))
+    for day, (live_counts, live_worlds) in live_days.items():
+        counts, worlds = days.setdefault(day, (Counter(), Counter()))
+        counts |= live_counts
+        worlds |= live_worlds
+    periods = {}
+    for day, (counts, worlds) in days.items():
+        counts["World visits"] = max(counts.get("World visits", 0), worlds.total())
+        for key in recap_periods(date.fromisoformat(day)):
+            totals, ranking, calendar = periods.setdefault(key, (Counter(), Counter(), {}))
+            totals.update(counts)
+            ranking.update(worlds)
+            calendar[day] = counts.total()
+    return {
+        key: {"combined": {"counts": {**counts, "Active days": len(calendar)},
+                            "worlds": worlds.most_common(20), "calendar": calendar}}
+        for key, (counts, worlds, calendar) in periods.items()
+    }

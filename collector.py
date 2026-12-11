@@ -69,6 +69,12 @@ def open_store(path):
         CREATE TABLE IF NOT EXISTS file_seen (
             journal TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY (journal, identity)
         );
+        CREATE TABLE IF NOT EXISTS companion_days (
+            source TEXT NOT NULL, day TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(source, day)
+        );
+        CREATE TABLE IF NOT EXISTS history_imports (
+            source TEXT PRIMARY KEY, path TEXT NOT NULL, scanned_at REAL NOT NULL
+        );
     """)
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -154,7 +160,7 @@ class LogCollector:
             return signature(info)
 
 
-def live_data(db, include_recaps=False):
+def live_data(db, include_recaps=False, *, include_daily=False):
     events = db.execute("SELECT stream, stamp, kind, key, label FROM shared_events ORDER BY stream, offset, stamp")
     self_names = defaultdict(set)
     for stream, label in db.execute("SELECT stream, label FROM shared_events WHERE kind='self'"):
@@ -162,6 +168,7 @@ def live_data(db, include_recaps=False):
     names, worlds, people, days, recent = {}, Counter(), set(), set(), []
     periods = {}
     periods_by_day = {}
+    daily = {}
     previous_stream = None
     world = pending = ""
     for stream, stamp, kind, key, label in events:
@@ -196,6 +203,11 @@ def live_data(db, include_recaps=False):
             heapq.heapreplace(recent, activity)
         day = stamp[:10]
         days.add(day)
+        if include_daily:
+            daily_counts, daily_worlds = daily.setdefault(day, (Counter(), Counter()))
+            daily_counts["World visits" if kind == "visit" else "Player events"] += 1
+            if kind == "visit":
+                daily_worlds[key] += 1
         if include_recaps:
             if day not in periods_by_day:
                 bins = []
@@ -214,6 +226,14 @@ def live_data(db, include_recaps=False):
               for stamp, kind, label in sorted(recent, reverse=True)]
     summary = (worlds.total(), len(worlds), len(people), len(days),
                [(names.get(key, key), count) for key, count in worlds.most_common(20)], recent)
+    if include_daily:
+        named_days = {}
+        for day, (counts, world_counts) in daily.items():
+            named = Counter()
+            for key, count in world_counts.items():
+                named[names.get(key, key)] += count
+            named_days[day] = counts, named
+        return summary, named_days
     if not include_recaps:
         return summary
     recaps = {
