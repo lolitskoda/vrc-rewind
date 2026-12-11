@@ -118,7 +118,7 @@ jobs:
             ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 dist/rewind-update.json
           $blob = git hash-object -w dist/rewind-update.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $tree = "100644 blob $blob`trewind-update.json" | git mktree
+          $tree = python -c "import subprocess,sys; entry = ('100644 blob ' + sys.argv[1] + '\trewind-update.json\0').encode(); print(subprocess.check_output(['git','mktree','-z'], input=entry).decode().strip())" $blob
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $ref = 'refs/heads/release-updates'
           $remote = git ls-remote origin $ref
