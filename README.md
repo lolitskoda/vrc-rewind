@@ -2,18 +2,24 @@
 
 VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard from your local VRChat logs and shows yearly summaries from an optional VRCX database.
 
-1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. For a portable copy, download `VRCRewind.exe` and put it in a permanent folder.
+1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. If you have v1.0.1 or earlier, run Setup once to switch to Setup-based updates.
 2. Open it and confirm the VRChat log folder. The default is `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`. Browse to the folder that contains `output_log*.txt` if yours is elsewhere.
 3. For historical rewinds, select `VRCX.sqlite3`. The usual location is `%APPDATA%\VRCX`. Leave the field blank to use live activity alone.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
 
 Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. Themes change the desktop dashboard. Exported HTML reports keep their own styling.
 
-Live collection starts with the logs still on disk and remembers its position as VRChat adds new lines. The Rewinds tab creates weekly, monthly, and yearly reports from the available activity. Select a period and choose **Open HTML report**, or use **Generate rewind** to scan again and build a report for an empty period. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+Live collection starts with the logs still on disk and remembers its position as VRChat adds new lines. Automatic rewinds use the PC's local clock:
+
+- Weekly rewinds generate at midnight at the start of Sunday and cover the previous Sunday through Saturday.
+- Monthly rewinds generate at midnight on the first and cover the previous month.
+- Yearly rewinds generate at midnight on December 2 and cover January 1 through December 1. December 2 onward still appears in live activity and weekly and monthly rewinds.
+
+If Rewind was closed or the PC was asleep, it generates overdue reports when it next runs. You can still open or generate a report on demand in the Rewinds tab. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
 Live activity and VRCX summaries are displayed separately so overlapping data stays distinguishable. The reports show activity totals, top worlds by visits, and game-log counts where the VRCX database has them.
 
-Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens the VRCX database read-only. The app uses the internet to check this repository’s GitHub Releases and download updates. With automatic updates enabled, it reads the release manifest at launch and every six hours, verifies the download against the published SHA-256 checksum, and restarts into the new version. You can turn this off in Settings.
+Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens the VRCX database read-only. The app uses the internet to check this repository and download updates. With automatic updates enabled, it checks at launch and every six hours, verifies Setup against the published SHA-256 checksum, and restarts after a per-user update. You can turn this off in Settings.
 
 If you upgraded from a portable build, Rewind offers Windows Setup when no installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
 
@@ -39,7 +45,7 @@ Rewind uses the file to exchange activity while keeping a separate local databas
 
 On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The portable executable is built at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
-To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow builds and publishes the installer and portable executable to GitHub Releases when that version is new.
+To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup as the release download and updates the checksum manifest on the `release-updates` branch.
 
 ## Test and benchmark
 

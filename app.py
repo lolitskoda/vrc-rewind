@@ -1,5 +1,5 @@
 import ctypes
-from datetime import date, timedelta
+from datetime import date, datetime, time as local_time, timedelta
 import base64
 import hashlib
 import json
@@ -29,14 +29,16 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from collector import DEFAULT_LOGS, DEFAULT_VRCX, LogCollector, live_data, open_store, period_starts, signature, vrcx_data
+from collector import DEFAULT_LOGS, DEFAULT_VRCX, LogCollector, live_data, open_store, signature, vrcx_data
+from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 1)
+VERSION = (1, 0, 2)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
+UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
@@ -48,32 +50,24 @@ UPDATE_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $exe = $env:VRC_REWIND_UPDATE_EXE
 $download = $env:VRC_REWIND_UPDATE_FILE
-$backup = "$download.previous"
+$restart = @()
+if ($env:VRC_REWIND_UPDATE_BACKGROUND -eq 'yes') { $restart += '--background' }
 try {
     Wait-Process -Id ([int]$env:VRC_REWIND_UPDATE_PID) -Timeout 30 -ErrorAction SilentlyContinue
-    for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        try {
-            [System.IO.File]::Replace($download, $exe, $backup)
-            break
-        } catch [System.IO.IOException] {
-            if ($attempt -eq 39) { throw }
-            Start-Sleep -Milliseconds 500
-        }
-    }
-    if ($env:VRC_REWIND_UPDATE_BACKGROUND -eq 'yes') {
-        Start-Process -FilePath $exe -ArgumentList '--background'
-    } else {
-        Start-Process -FilePath $exe
-    }
-    Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
+    $directory = [System.IO.Path]::GetDirectoryName($exe)
+    $installArgs = '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $directory + '"')
+    $installer = Start-Process -FilePath $download -ArgumentList $installArgs -Wait -PassThru
+    if ($installer.ExitCode -ne 0) { throw "Windows Setup exited with code $($installer.ExitCode)" }
 } catch {
     $_ | Out-File -LiteralPath $env:VRC_REWIND_UPDATE_LOG -Append
-    if (Test-Path -LiteralPath $backup) {
-        [System.IO.File]::Replace($backup, $exe, $null)
-    }
-    Start-Process -FilePath $exe -ArgumentList '--skip-update'
+    $restart += '--skip-update'
 } finally {
     Remove-Item -LiteralPath $download -ErrorAction SilentlyContinue
+}
+if ($restart.Count -gt 0) {
+    Start-Process -FilePath $exe -ArgumentList $restart
+} else {
+    Start-Process -FilePath $exe
 }
 exit 0
 """
@@ -105,8 +99,7 @@ def machine_install():
 
 
 def release_manifest(tag=None):
-    prefix = f"{RELEASES}/download/{tag}" if tag else f"{RELEASES}/latest/download"
-    request = Request(f"{prefix}/rewind-update.json", headers={"User-Agent": "VRC-Rewind"})
+    request = Request(UPDATE_MANIFEST, headers={"User-Agent": "VRC-Rewind", "Cache-Control": "no-cache"})
     with urlopen(request, timeout=10) as response:
         raw = response.read(16385)
     if len(raw) > 16384:
@@ -155,6 +148,12 @@ def stage_download(release, tag, name, directory, suffix):
         if staged:
             staged.unlink(missing_ok=True)
         raise
+
+
+def stage_setup(manifest, tag):
+    directory = DATA / "setup"
+    directory.mkdir(parents=True, exist_ok=True)
+    return stage_download(manifest, tag, "VRCRewind-Setup.exe", directory, ".exe")
 
 
 def icon_image():
@@ -315,6 +314,7 @@ class App(QMainWindow):
         self.history = {}
         self.recaps = {}
         self.generated = set()
+        self.scheduled = frozenset()
         self.checking = False
         self.setup_prompted = False
         self.setup_downloading = False
@@ -444,7 +444,7 @@ class App(QMainWindow):
         return fields
 
     def make_recaps(self):
-        view, content = section("Rewinds", "Browse the weeks, months, and years you’ve recorded.")
+        view, content = section("Rewinds", "Generated at local midnight on Sundays, the first of the month, and December 2.")
         controls = QHBoxLayout()
         group = QButtonGroup(self)
         for period in ("Weekly", "Monthly", "Yearly"):
@@ -736,15 +736,17 @@ class App(QMainWindow):
 
     def open_update(self):
         if self.setup_update:
-            tag, release = self.setup_update
-            response = QMessageBox.question(self, "Update VRC Rewind",
-                f"{tag} is ready. Updating an all-users installation opens Windows Setup and requires administrator approval. Continue?")
+            tag, release, all_users = self.setup_update
+            prompt = f"{tag} is ready. Continue to Windows Setup?"
+            if all_users:
+                prompt = f"{tag} is ready. Updating for all users requires administrator approval. Continue to Windows Setup?"
+            response = QMessageBox.question(self, "Update VRC Rewind", prompt)
             if response == QMessageBox.StandardButton.Yes:
-                self.download_setup(tag, release, all_users=True)
+                self.download_setup(tag, release, all_users=all_users)
         else:
             webbrowser.open(RELEASES)
 
-    def download_setup(self, tag=VERSION_TAG, release=None, all_users=False):
+    def download_setup(self, tag=None, release=None, all_users=False):
         if self.setup_downloading:
             return
         self.setup_downloading = True
@@ -754,10 +756,8 @@ class App(QMainWindow):
         def download():
             try:
                 manifest = release if release is not None else release_manifest(tag)
-                directory = DATA / "setup"
-                directory.mkdir(parents=True, exist_ok=True)
-                staged = stage_download(manifest, tag, "VRCRewind-Setup.exe", directory, ".exe")
-                path = directory / "VRCRewind-Setup.exe"
+                staged = stage_setup(manifest, manifest["tag_name"])
+                path = staged.with_name("VRCRewind-Setup.exe")
                 try:
                     staged.replace(path)
                 finally:
@@ -840,7 +840,7 @@ class App(QMainWindow):
         archive, archive_error, archive_marker = {}, "", None
         archive_path, archive_check, archive_read = None, 0, 0
         previous_display, last_event = None, None
-        published, report_retry = {}, None
+        published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
                 while not self.stop.is_set():
@@ -850,6 +850,7 @@ class App(QMainWindow):
                         self.changed.wait()
                         continue
                     now = time.monotonic()
+                    today = date.today()
                     rebuild = self.rebuild.is_set()
                     if rebuild:
                         self.rebuild.clear()
@@ -883,9 +884,11 @@ class App(QMainWindow):
                             summary, recaps = live_data(db, include_recaps=True)
                             last_event = newest
                             delay = 4
-                        if live_changed or archive_changed or (report_retry is not None and now >= report_retry):
+                        if (live_changed or archive_changed or today != last_report_day
+                                or (report_retry is not None and now >= report_retry)):
                             report_retry = None
-                            for key in recaps.keys() | archive.keys():
+                            due = scheduled_periods(today, recaps.keys() | archive.keys())
+                            for key in due:
                                 data = recaps.get(key), archive.get(key)
                                 if published.get(key) != data:
                                     try:
@@ -895,6 +898,8 @@ class App(QMainWindow):
                                         report_retry = now + 60
                                         logging.warning("Could not refresh local HTML reports.")
                                         break
+                            last_report_day = today
+                            scheduled = frozenset(published)
                         while not self.report_requests.empty():
                             key = self.report_requests.get_nowait()
                             try:
@@ -903,16 +908,17 @@ class App(QMainWindow):
                             except OSError as error:
                                 self.dispatch.emit("notice", f"Could not write the HTML report. {error}")
                         status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                        display = (status, archive_error, date.today())
+                        display = (status, archive_error, today, scheduled)
                         if live_changed or archive_changed or display != previous_display:
-                            self.dispatch.emit("data", (summary, recaps, archive, status, archive_error))
+                            self.dispatch.emit("data", (summary, recaps, archive, status, archive_error, display[3]))
                         previous_display = display
                     except (OSError, sqlite3.Error) as error:
                         status = f"Could not read live activity. Retrying. {error}"
                         if status != previous_display:
                             self.dispatch.emit("status", status)
                         previous_display = status
-                    self.changed.wait(delay)
+                    midnight = datetime.combine(today + timedelta(days=1), local_time.min).timestamp()
+                    self.changed.wait(min(delay, max(0.05, midnight - time.time())))
         except sqlite3.Error as error:
             self.dispatch.emit("status", f"Could not open local activity storage. {error}")
 
@@ -934,7 +940,8 @@ class App(QMainWindow):
     def refresh_dates(self, keep_date=True):
         current = period_starts(date.today())[self.period]
         selection = self.recap_date.currentData() if keep_date else None
-        available = {stamp for period, stamp in self.recaps.keys() | self.history.keys() if period == self.period}
+        available = {stamp for period, stamp in self.recaps.keys() | self.history.keys() | self.scheduled
+                     if period == self.period}
         self.recap_date.blockSignals(True)
         self.recap_date.clear()
         for stamp in sorted(available | {current}, reverse=True):
@@ -966,7 +973,7 @@ class App(QMainWindow):
         key = self.period, stamp
         recap = self.recaps.get(key)
         history = self.history.get(key)
-        generated = key in self.generated
+        generated = key in self.generated or key in self.scheduled
         self.empty.setVisible(not recap and not history and not generated)
         self.open_report.setVisible(bool(recap or history or generated))
         self.recap_live.setVisible(bool(recap or generated))
@@ -995,7 +1002,7 @@ class App(QMainWindow):
             self.quit()
             return
         if action == "data":
-            live, recaps, history, status, archive_error = value
+            live, recaps, history, status, archive_error, scheduled = value
             self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
             for field, number in zip(self.live_stats, live[:4]):
                 field.setText(f"{number:,}")
@@ -1004,8 +1011,9 @@ class App(QMainWindow):
             self.fill(self.activity, [(stamp.replace("T", " "), labels[kind], title)
                                       for stamp, kind, title in live[5]])
             today = date.today()
-            if recaps is not self.recaps or history != self.history or today != getattr(self, "today", None):
-                self.recaps, self.history, self.today = recaps, history, today
+            if (recaps is not self.recaps or history != self.history or self.scheduled != scheduled
+                    or today != getattr(self, "today", None)):
+                self.recaps, self.history, self.today, self.scheduled = recaps, history, today, scheduled
                 self.refresh_dates()
         elif action == "status":
             self.status.setText(value)
@@ -1014,16 +1022,16 @@ class App(QMainWindow):
         elif action == "update":
             self.tray.setToolTip(f"VRC Rewind — {value} available")
             self.update_label.setText(f"Download {value} on GitHub")
-        elif action == "machine-update":
-            tag, manifest, manual = value
+        elif action == "setup-update":
+            tag, manifest, manual, all_users = value
             already_available = self.setup_update and self.setup_update[0] == tag
-            self.setup_update = tag, manifest
+            self.setup_update = tag, manifest, all_users
             if self.ui_ready:
                 self.update_label.setText(f"Install {tag} with Setup")
             if manual:
                 self.open_update()
             elif not already_available:
-                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} for all users.")
+                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} with Windows Setup.")
         elif action == "notice":
             QMessageBox.information(self, "VRC Rewind", value)
         elif action == "update-failed":
@@ -1042,7 +1050,7 @@ class App(QMainWindow):
             response = QMessageBox.question(self, "Windows Setup",
                 "Setup could not be downloaded or verified. Open the GitHub release page?")
             if response == QMessageBox.StandardButton.Yes:
-                webbrowser.open(f"{RELEASES}/tag/{value}")
+                webbrowser.open(f"{RELEASES}/tag/{value}" if value else RELEASES)
         elif action == "install":
             self.install(*value)
         elif action == "update-done":
@@ -1055,7 +1063,7 @@ class App(QMainWindow):
         QTimer.singleShot(6 * 60 * 60 * 1000, self.periodic_update)
 
     def check_updates(self, manual):
-        if self.checking:
+        if self.checking or self.setup_downloading:
             return
         self.checking = True
 
@@ -1066,13 +1074,16 @@ class App(QMainWindow):
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
-                    if getattr(sys, "frozen", False) and machine_install():
-                        self.dispatch.emit("machine-update", (tag, release, manual))
-                    elif getattr(sys, "frozen", False):
-                        staged = stage_download(release, tag, "VRCRewind.exe", Path(sys.executable).parent, ".update")
-                        self.dispatch.emit("install", (tag, staged, manual))
-                    else:
+                    if not getattr(sys, "frozen", False):
                         self.dispatch.emit("update", tag)
+                    else:
+                        all_users = machine_install()
+                        registered_for_user = Path(sys.executable) in installation_paths(winreg.HKEY_CURRENT_USER)
+                        if registered_for_user and not all_users:
+                            staged = stage_setup(release, tag)
+                            self.dispatch.emit("install", (tag, staged, manual))
+                        else:
+                            self.dispatch.emit("setup-update", (tag, release, manual, all_users))
                 elif manual:
                     self.dispatch.emit("notice", "You’re running the latest published version.")
             except HTTPError as error:

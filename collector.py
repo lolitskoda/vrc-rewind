@@ -7,8 +7,10 @@ import sqlite3
 import uuid
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
+
+from recap_schedule import recap_periods
 
 DEFAULT_LOGS = Path.home() / "AppData/LocalLow/VRChat/VRChat"
 DEFAULT_VRCX = Path(os.environ["APPDATA"]) / "VRCX/VRCX.sqlite3"
@@ -154,14 +156,6 @@ class LogCollector:
             return signature(info)
 
 
-def period_starts(day):
-    return {
-        "Weekly": (day - timedelta(days=day.weekday())).isoformat(),
-        "Monthly": day.replace(day=1).isoformat(),
-        "Yearly": day.replace(month=1, day=1).isoformat(),
-    }
-
-
 def live_data(db, include_recaps=False):
     events = db.execute("SELECT stream, stamp, kind, key, label FROM shared_events ORDER BY stream, offset, stamp")
     self_names = defaultdict(set)
@@ -207,7 +201,7 @@ def live_data(db, include_recaps=False):
         if include_recaps:
             if day not in periods_by_day:
                 bins = []
-                for key_period in period_starts(date.fromisoformat(day)).items():
+                for key_period in recap_periods(date.fromisoformat(day)):
                     if key_period not in periods:
                         periods[key_period] = (Counter(), set(), Counter())
                     bins.append(periods[key_period])
@@ -258,7 +252,7 @@ def vrcx_data(path):
                 if day not in days:
                     try:
                         day_value = date.fromisoformat(day)
-                        days[day] = list(period_starts(day_value).items()) if 2 <= day_value.year <= 9998 else []
+                        days[day] = list(recap_periods(day_value)) if 2 <= day_value.year <= 9998 else []
                     except ValueError:
                         days[day] = []
                 for key in days[day]:

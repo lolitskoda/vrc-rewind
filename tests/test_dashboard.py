@@ -26,7 +26,7 @@ class DashboardTests(unittest.TestCase):
             root = Path(folder)
             logs = root / "logs"
             logs.mkdir()
-            day = date.today()
+            day = date(date.today().year - 1, 11, 15)
             (logs / "output_log_test.txt").write_text(
                 f"{day:%Y.%m.%d} 12:00:00 Log - [Behaviour] Entering Room: Test World\n"
                 f"{day:%Y.%m.%d} 12:00:01 Log - [Behaviour] Joining wrld_test\n",

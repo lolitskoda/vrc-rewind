@@ -1,19 +1,11 @@
-from calendar import monthrange
 from datetime import date, timedelta
 from html import escape
-
-
-def period_length(period, start):
-    if period == "Weekly":
-        return 7
-    if period == "Monthly":
-        return monthrange(start.year, start.month)[1]
-    return (date(start.year + 1, 1, 1) - start).days
+from recap_schedule import period_deadline
 
 
 def activity_bins(period, start, calendar):
     step = 7 if period == "Yearly" else 1
-    length = period_length(period, start)
+    length = (period_deadline(period, start) - start).days
     return [
         ((start + timedelta(days=index)).isoformat(),
          sum(calendar.get((start + timedelta(days=offset)).isoformat(), 0)
@@ -41,7 +33,7 @@ def cards(pairs):
 
 def render_report(period, stamp, live, vrcx):
     start = date.fromisoformat(stamp)
-    end = start + timedelta(days=period_length(period, start) - 1)
+    end = period_deadline(period, start) - timedelta(days=1)
     title = f"Your {dict(Weekly='week', Monthly='month', Yearly='year')[period]} in VRChat"
     dates = f"{start:%b %d, %Y} – {end:%b %d, %Y}"
     vrcx_section = ""

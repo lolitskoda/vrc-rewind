@@ -47,22 +47,22 @@ class CollectorTests(unittest.TestCase):
     def test_room_names_self_exclusion_and_period_boundaries(self):
         file = self.root / "output_log_example.txt"
         file.write_text(
-            log("Joining wrld_first", "2026.12.06 23:58:00")
-            + log("Joining or Creating Room: First", "2026.12.06 23:58:01")
-            + log("OnPlayerJoined Me (usr_self)", "2026.12.06 23:59:00")
-            + log('Initialized PlayerAPI "Me" is local', "2026.12.06 23:59:01")
-            + log("Entering Room: Second", "2026.12.07 00:00:01")
-            + log("Joining wrld_second", "2026.12.07 00:01:00")
-            + log("OnPlayerJoined Friend (usr_friend)", "2026.12.07 00:01:01"),
+            log("Joining wrld_first", "2026.12.05 23:58:00")
+            + log("Joining or Creating Room: First", "2026.12.05 23:58:01")
+            + log("OnPlayerJoined Me (usr_self)", "2026.12.05 23:59:00")
+            + log('Initialized PlayerAPI "Me" is local', "2026.12.05 23:59:01")
+            + log("Entering Room: Second", "2026.12.06 00:00:01")
+            + log("Joining wrld_second", "2026.12.06 00:01:00")
+            + log("OnPlayerJoined Friend (usr_friend)", "2026.12.06 00:01:01"),
             encoding="utf-8",
         )
         self.scanner.collect(self.db, self.root)
         total, recaps = live_data(self.db, True)
         self.assertEqual(total[:4], (2, 2, 1, 2))
-        self.assertEqual(recaps[("Weekly", "2026-11-30")][:5], (1, 1, 0, 1, [("First", 1)]))
-        self.assertEqual(recaps[("Weekly", "2026-12-07")][:5], (1, 1, 1, 1, [("Second", 1)]))
+        self.assertEqual(recaps[("Weekly", "2026-11-29")][:5], (1, 1, 0, 1, [("First", 1)]))
+        self.assertEqual(recaps[("Weekly", "2026-12-06")][:5], (1, 1, 1, 1, [("Second", 1)]))
         self.assertEqual(recaps[("Monthly", "2026-12-01")][:4], (2, 2, 1, 2))
-        self.assertEqual(recaps[("Yearly", "2026-01-01")][:4], (2, 2, 1, 2))
+        self.assertNotIn(("Yearly", "2026-01-01"), recaps)
 
     def test_legacy_events_are_migrated_once(self):
         legacy = self.root / "legacy.sqlite3"
@@ -109,14 +109,15 @@ class VrcxTests(unittest.TestCase):
                     ("2026-12-09T15:00:00", "Town"),
                     ("2026-12-09T15:10:00", None),
                     ("2026-12-10T15:00:00", "Town"),
-                    ("2025-12-09T15:00:00", "Hill"),
+                    ("2025-11-09T15:00:00", "Hill"),
                     ("invalid", "Ignore"),
                 ])
                 db.execute("INSERT INTO gamelog_join_leave VALUES ('2026-12-09T15:00:00')")
             before = path.read_bytes()
             result = vrcx_data(path)
-            for key in (("Weekly", "2026-12-07"), ("Monthly", "2026-12-01"), ("Yearly", "2026-01-01")):
+            for key in (("Weekly", "2026-12-06"), ("Monthly", "2026-12-01")):
                 self.assertEqual(result[key]["counts"], {"World visits": 3, "Player events": 1})
                 self.assertEqual(result[key]["worlds"], [("Town", 2)])
             self.assertEqual(result[("Yearly", "2025-01-01")]["worlds"], [("Hill", 1)])
+            self.assertNotIn(("Yearly", "2026-01-01"), result)
             self.assertEqual(path.read_bytes(), before)

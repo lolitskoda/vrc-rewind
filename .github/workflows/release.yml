@@ -72,7 +72,7 @@ jobs:
           Test-Rewind (Resolve-Path 'dist/VRCRewind.exe').Path 'portable'
           $setup = (Resolve-Path 'dist/VRCRewind-Setup.exe').Path
           foreach ($scope in 'CURRENTUSER', 'ALLUSERS') {
-            $target = Join-Path $env:RUNNER_TEMP "rewind-app-$scope"
+            $target = Join-Path $env:RUNNER_TEMP "rewind app $scope"
             $installer = Start-Process -FilePath $setup -ArgumentList "/$scope", '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $target + '"'), ('/LOG="' + $target + '.log"') -Wait -PassThru
             if ($installer.ExitCode -ne 0) {
               if (Test-Path "$target.log") { Get-Content "$target.log" }
@@ -82,7 +82,12 @@ jobs:
             $env:REWIND_TEST_TARGET = $target
             python -c "import os, winreg; from pathlib import Path; from app import installation_paths; root = winreg.HKEY_LOCAL_MACHINE if os.environ['REWIND_TEST_SCOPE'] == 'ALLUSERS' else winreg.HKEY_CURRENT_USER; assert Path(os.environ['REWIND_TEST_TARGET']) / 'VRCRewind.exe' in installation_paths(root)"
             if ($LASTEXITCODE) { throw "Setup registration missing for $scope" }
-            Test-Rewind (Join-Path $target 'VRCRewind.exe') $scope
+            $executable = Join-Path $target 'VRCRewind.exe'
+            Test-Rewind $executable $scope
+            if ($scope -eq 'CURRENTUSER') {
+              python -m tests.smoke_setup_update $setup $executable
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
           }
       - name: Publish release
         if: steps.release.outputs.publish == 'true'
@@ -90,16 +95,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          $assets = foreach ($name in 'VRCRewind.exe', 'VRCRewind-Setup.exe') {
-            $file = Get-Item "dist/$name"
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
-            @{
-              name = $name
-              size = $file.Length
-              digest = "sha256:$hash"
-              browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/$name"
-            }
+          gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe --target "$env:GITHUB_SHA" --generate-notes
+      - name: Publish update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $name = 'VRCRewind-Setup.exe'
+          if (!(Test-Path "dist/$name")) {
+            gh release download "$env:RELEASE_TAG" --pattern $name --dir dist
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          @{tag_name = $env:RELEASE_TAG; assets = @($assets)} |
+          $file = Get-Item "dist/$name"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+          $asset = @{
+            name = $name
+            size = $file.Length
+            digest = "sha256:$hash"
+            browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/$name"
+          }
+          @{tag_name = $env:RELEASE_TAG; assets = @($asset)} |
             ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 dist/rewind-update.json
-          gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe dist/VRCRewind.exe dist/rewind-update.json --target "$env:GITHUB_SHA" --generate-notes
+          $blob = git hash-object -w dist/rewind-update.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tree = "100644 blob $blob`trewind-update.json" | git mktree
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $ref = 'refs/heads/release-updates'
+          $remote = git ls-remote origin $ref
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $parentArgs = @()
+          if ($remote) {
+            git fetch --no-tags origin $ref
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if ((git rev-parse 'FETCH_HEAD^{tree}') -eq $tree) { exit 0 }
+            $parentArgs = @('-p', (git rev-parse FETCH_HEAD))
+          }
+          $commit = git -c 'user.name=VRC Rewind Releases' -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' commit-tree $tree @parentArgs -m "Publish $env:RELEASE_TAG update manifest"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git push origin "${commit}:${ref}"
