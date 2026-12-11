@@ -27,16 +27,17 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
 from history_sources import HISTORY_SOURCES, HistoryCache, default_source_paths, history_paths
 from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
+from report_image import image_sections, rewind_markup, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 7)
+VERSION = (1, 0, 8)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -517,8 +518,17 @@ class App(QMainWindow):
         empty_layout.addWidget(self.empty_text)
         empty_layout.addWidget(button("Generate rewind", self.generate_rewind, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
         content.addWidget(self.empty)
-        self.open_report = button("Open HTML report", self.generate_rewind)
-        content.addWidget(self.open_report, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.download_rewind = QPushButton("Download PNG")
+        self.download_menu = QMenu(self.download_rewind)
+        self.download_rewind.setMenu(self.download_menu)
+        self.view_rewind = QPushButton("View full rewind")
+        self.view_rewind.setCheckable(True)
+        self.view_rewind.toggled.connect(self.render_archive)
+        report_controls = QHBoxLayout()
+        report_controls.addWidget(self.view_rewind)
+        report_controls.addWidget(self.download_rewind)
+        report_controls.addStretch()
+        content.addLayout(report_controls)
         self.recap_live = QWidget()
         recap_layout = QVBoxLayout(self.recap_live)
         recap_layout.setContentsMargins(0, 0, 0, 0)
@@ -548,6 +558,10 @@ class App(QMainWindow):
         history_panel.addWidget(self.archive_worlds)
         content.addWidget(self.recap_vrcx)
         content.addWidget(self.recap_live)
+        self.saved_rewind = QTextBrowser()
+        self.saved_rewind.setOpenLinks(False)
+        self.saved_rewind.setMinimumHeight(460)
+        content.addWidget(self.saved_rewind)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
         self.refresh_dates()
@@ -1077,18 +1091,39 @@ class App(QMainWindow):
         recap = self.recaps.get(key)
         history = self.history.get(key)
         generated = key in self.generated or key in self.scheduled
+        show_full = self.view_rewind.isChecked() and bool(recap or history)
         self.empty.setVisible(not recap and not history and not generated)
-        self.open_report.setVisible(bool(recap or history or generated))
-        self.recap_live.setVisible(bool(recap or (generated and not history)))
-        self.recap_vrcx.setVisible(bool(self.rewind_sources))
+        self.download_rewind.setVisible(bool(recap or history or generated))
+        self.view_rewind.setVisible(bool(recap or history))
+        self.view_rewind.setText("Back to summary" if show_full else "View full rewind")
+        self.recap_live.setVisible(bool(recap) and not show_full)
+        self.recap_vrcx.setVisible(bool(self.rewind_sources) and not show_full)
+        archived = ""
+        if generated and not recap and not history and stamp:
+            try:
+                saved_html = (REPORTS / f"{self.period.lower()}-{stamp}.html").read_text(encoding="utf-8")
+                archived = saved_html.partition("<main>")[2].partition("</main>")[0]
+            except (OSError, UnicodeError):
+                pass
+        self.saved_rewind.setVisible(bool(archived or (show_full and (recap or history))))
         if not stamp:
             return
-        if recap or generated:
-            values = recap or (0, 0, 0, 0, [], {})
-            for field, value in zip(self.recap_stats, values[:4]):
+        sections = image_sections(*key, recap, history)
+        if archived or show_full:
+            self.saved_rewind.setHtml(rewind_markup(*key, sections.values(), archived))
+        self.download_menu.clear()
+        self.download_menu.addAction("Full rewind", lambda: self.export_rewind(key, sections, archived))
+        if sections:
+            individual = self.download_menu.addMenu("Individual sections")
+            individual.addAction("Save all sections", lambda: self.export_rewind(key, sections, separate=True))
+            for name, (title, _, _) in sections.items():
+                individual.addAction(title, lambda checked=False, name=name:
+                                     self.export_rewind(key, {name: sections[name]}, suffix=name))
+        if recap:
+            for field, value in zip(self.recap_stats, recap[:4]):
                 field.setText(f"{value:,}")
-            self.fill(self.recap_worlds, values[4])
-            bins = activity_bins(self.period, date.fromisoformat(stamp), values[5])
+            self.fill(self.recap_worlds, recap[4])
+            bins = activity_bins(self.period, date.fromisoformat(stamp), recap[5])
             self.bars.set_values([count for _, count in bins])
             self.bars.setToolTip("Events by week" if self.period == "Yearly" else "Events by day")
         if self.rewind_sources:
@@ -1103,6 +1138,29 @@ class App(QMainWindow):
             self.archive_source.setCurrentIndex(self.archive_source.findData(selected))
             self.archive_source.blockSignals(False)
             self.render_history_source()
+
+    def export_rewind(self, key, sections, archived="", *, suffix="", separate=False):
+        basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}"
+        theme = THEMES[self.theme]
+        try:
+            if separate:
+                folder = QFileDialog.getExistingDirectory(self, "Choose a folder for rewind sections")
+                if folder:
+                    for name, section in sections.items():
+                        path = Path(folder) / f"{basename}-{name}.png"
+                        if path.exists() and QMessageBox.question(self, "Replace image", f"Replace {path.name}?") != QMessageBox.StandardButton.Yes:
+                            continue
+                        save_rewind_image(path, *key, [section], theme)
+            else:
+                filename = f"{basename}-{suffix}.png" if suffix else f"{basename}.png"
+                selected, _ = QFileDialog.getSaveFileName(self, "Save rewind image", filename, "PNG image (*.png)")
+                if selected:
+                    path = Path(selected)
+                    if path.suffix.lower() != ".png":
+                        path = path.with_suffix(".png")
+                    save_rewind_image(path, *key, sections.values(), theme, archived)
+        except OSError as error:
+            QMessageBox.warning(self, "Could not save rewind image", str(error))
 
     def render_history_source(self, *_):
         period = self.period, self.recap_date.currentData()
@@ -1163,10 +1221,9 @@ class App(QMainWindow):
             if response == QMessageBox.StandardButton.Yes:
                 webbrowser.open(RELEASES)
         elif action == "report":
-            key, path = value
+            key, _ = value
             self.generated.add(key)
             self.render_archive()
-            webbrowser.open(path.resolve().as_uri())
         elif action == "setup-ready":
             self.launch_setup(*value)
         elif action == "setup-failed":

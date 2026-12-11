@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtGui import QPalette
+from PySide6.QtGui import QImage, QPalette
 from PySide6.QtWidgets import QApplication
 
 import app
@@ -138,6 +138,23 @@ class DashboardTests(unittest.TestCase):
                         self.assertIn("VRCX-0 Test World", content)
                         if period == "Yearly":
                             self.assertIn("VRCX Test World", content)
+                    key = "Yearly", app.period_starts(day)["Yearly"]
+                    window.view_rewind.click()
+                    self.assertFalse(window.saved_rewind.isHidden())
+                    self.assertIn("VRCX Test World", window.saved_rewind.toPlainText())
+                    self.assertIn("VRCX-0 Test World", window.saved_rewind.toPlainText())
+                    sections = app.image_sections(*key, None, window.history[key])
+                    with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(root / "full.png"), "")):
+                        window.download_menu.actions()[0].trigger()
+                    with patch.object(app.QFileDialog, "getExistingDirectory", return_value=str(root)):
+                        window.download_menu.actions()[1].menu().actions()[0].trigger()
+                    full = QImage(str(root / "full.png"))
+                    self.assertFalse(full.isNull())
+                    for source in ("vrcx", "vrcx0"):
+                        image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
+                        self.assertFalse(image.isNull())
+                        self.assertLess(image.height(), full.height())
+                    self.assertEqual(set(sections), {"vrcx", "vrcx0"})
                     self.assertEqual(database.read_bytes(), original)
                 finally:
                     window.quit()
