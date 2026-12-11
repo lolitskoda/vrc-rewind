@@ -3,6 +3,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import date
 from contextlib import closing
@@ -57,6 +59,32 @@ class DashboardTests(unittest.TestCase):
                 finally:
                     window.quit()
                     window.deleteLater()
+
+    def test_quit_waits_for_the_database_worker_to_finish_opening(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            started = threading.Event()
+            open_store = app.open_store
+
+            def slower_open(path):
+                db = open_store(path)
+                started.set()
+                time.sleep(0.5)
+                return db
+
+            with (
+                patch.multiple(app, DATA=root, CONFIG=root / "settings.json", REPORTS=root / "rewinds"),
+                patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+                patch("app.open_store", side_effect=slower_open),
+                patch("app.LanSync"),
+            ):
+                window = app.App(self.qt)
+                try:
+                    self.assertTrue(started.wait(4))
+                finally:
+                    window.quit()
+                    window.deleteLater()
+                self.assertFalse(window.worker_thread.is_alive())
 
     def test_file_sync_mode_is_saved_separately(self):
         with tempfile.TemporaryDirectory() as folder:

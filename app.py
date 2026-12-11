@@ -841,7 +841,7 @@ class App(QMainWindow):
         self.changed.set()
         self.sync.close()
         self.tray.hide()
-        self.worker_thread.join(timeout=0.35)
+        self.worker_thread.join(timeout=5)
         self.qt_app.quit()
 
     def pick_logs(self):
@@ -892,6 +892,8 @@ class App(QMainWindow):
         self.config = config
 
     def worker(self):
+        if self.stop.is_set():
+            return
         scanner = LogCollector()
         history = HistoryCache()
         archive, archive_paths, archive_check = {}, None, 0
@@ -918,6 +920,8 @@ class App(QMainWindow):
                         if archive_changed:
                             archive = fresh
                         archive_paths, archive_check = paths, now + 30
+                    if self.stop.is_set():
+                        return
                     delay = 12
                     try:
                         before = db.total_changes
