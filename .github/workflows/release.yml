@@ -17,6 +17,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -89,13 +91,27 @@ jobs:
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
             }
           }
-      - name: Publish release
+      - name: Verify legacy updater and publish release
         if: steps.release.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe --target "$env:GITHUB_SHA" --generate-notes
+          $assets = foreach ($name in 'VRCRewind-Setup.exe', 'VRCRewind.exe') {
+            $file = Get-Item "dist/$name"
+            @{
+              name = $name
+              size = $file.Length
+              digest = "sha256:$((Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant())"
+              browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/$name"
+            }
+          }
+          New-Item -Path dist/legacy -ItemType Directory -Force | Out-Null
+          @{tag_name = $env:RELEASE_TAG; assets = @($assets)} |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8NoBOM dist/legacy/rewind-update.json
+          python -m tests.smoke_legacy_update dist/legacy/rewind-update.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe 'dist/VRCRewind.exe#Automatic update for older versions' dist/legacy/rewind-update.json --target "$env:GITHUB_SHA" --generate-notes
       - name: Publish update manifest
         env:
           GH_TOKEN: ${{ github.token }}

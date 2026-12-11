@@ -9,7 +9,7 @@ VRC Rewind is a Windows tray app made with Codex. It turns your local VRChat log
 3. To bring in companion history, open **Settings → Companion databases**. Rewind fills in known default paths. Browse to an alternate file or clear a field to disable that source.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
 
-If you have v1.0.1 or earlier, run Setup once to switch to Setup-based updates. Your settings, activity, and reports carry over. For an all-users installation, each Windows account keeps its own startup preference, settings, and activity database.
+If you have v0.3.0 through v1.0.1, leave automatic updates on or choose **Check for updates**. GitHub provides the compatibility files these versions expect. If you have v0.2.0 or earlier, use Setup once. Those versions can show an update notice and have no built-in installer. Your settings, activity, and reports carry over. For an all-users installation, each Windows account keeps its own startup preference, settings, and activity database.
 
 ## Live activity and rewinds
 
@@ -75,7 +75,7 @@ If Rewind is running from an older portable copy with no registered installation
 
 On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The build puts the application binary at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
-To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup as the release download and updates the checksum manifest on the `release-updates` branch.
+To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup and the two compatibility files old updaters request by name. It also updates the Setup checksum manifest on the `release-updates` branch.
 
 ## Test and benchmark
 

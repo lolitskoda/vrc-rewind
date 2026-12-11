@@ -36,7 +36,7 @@ from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, rea
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 5)
+VERSION = (1, 0, 6)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
