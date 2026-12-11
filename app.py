@@ -29,13 +29,14 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from collector import DEFAULT_LOGS, DEFAULT_VRCX, LogCollector, live_data, open_store, signature, vrcx_data
+from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
+from history_sources import HISTORY_SOURCES, HistoryCache, default_source_paths, history_paths
 from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 2)
+VERSION = (1, 0, 3)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -169,18 +170,6 @@ def icon_image():
         painter.drawPolygon(QPolygonF([QPointF(x, 32), QPointF(x + 20, 17), QPointF(x + 20, 47)]))
     painter.end()
     return image
-
-
-def database_signature(path):
-    if path is None:
-        return ()
-    markers = []
-    for file in (path, path.with_name(path.name + "-wal")):
-        try:
-            markers.append(signature(file.stat()))
-        except FileNotFoundError:
-            markers.append(None)
-    return path, *markers
 
 
 def autostart(enabled):
@@ -326,6 +315,7 @@ class App(QMainWindow):
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.config = {}
+        self.history_defaults = default_source_paths()
         self.theme = theme_key(self.config.get("theme"))
         apply_theme(self.qt_app, THEMES[self.theme])
         if not self.config or "--background" not in sys.argv:
@@ -484,7 +474,10 @@ class App(QMainWindow):
         self.recap_vrcx = QWidget()
         vh = QVBoxLayout(self.recap_vrcx)
         vh.setContentsMargins(0, 0, 0, 0)
-        history_panel = panel(vh, "VRCX history")
+        history_panel = panel(vh, "Companion history")
+        self.archive_source = QComboBox()
+        self.archive_source.currentIndexChanged.connect(self.render_history_source)
+        history_panel.addWidget(self.archive_source, alignment=Qt.AlignmentFlag.AlignLeft)
         self.coverage = label("", "muted")
         self.coverage.setWordWrap(True)
         history_panel.addWidget(self.coverage)
@@ -499,19 +492,29 @@ class App(QMainWindow):
         view, content = section("Settings", "Choose local data sources and how Rewind runs.")
         sources = panel(content, "Data sources")
         self.logs = QLineEdit(self.config.get("logs", str(DEFAULT_LOGS)))
-        self.vrcx = QLineEdit(self.config.get("vrcx", str(DEFAULT_VRCX)))
-        for title, field, browse in [
-            ("VRChat log folder", self.logs, self.pick_logs),
-            ("VRCX database (optional)", self.vrcx, self.pick_vrcx),
-        ]:
-            sources.addWidget(label(title, "muted"))
+        sources.addWidget(label("VRChat log folder", "muted"))
+        logs_row = QHBoxLayout()
+        logs_row.addWidget(self.logs, 1)
+        logs_row.addWidget(button("Browse…", self.pick_logs))
+        sources.addLayout(logs_row)
+        companions = panel(content, "Companion databases")
+        active = history_paths(self.config, self.history_defaults)
+        self.history_fields = {}
+        for key, source in HISTORY_SOURCES.items():
             row = QHBoxLayout()
+            name = label(source.name, "muted")
+            name.setMinimumWidth(151)
+            row.addWidget(name)
+            field = QLineEdit(str(active[key]) if active.get(key) else "")
+            field.setPlaceholderText(source.filename if key != "nexus" else "Decrypted SQLite export")
+            self.history_fields[key] = field
             row.addWidget(field, 1)
-            row.addWidget(button("Browse…", browse))
-            sources.addLayout(row)
-        hint = label("Choose the folder with output_log files. Leave VRCX blank to use VRChat logs alone.", "muted")
+            row.addWidget(button("Browse…", lambda _=False, source_key=key: self.pick_database(source_key)))
+            companions.addLayout(row)
+        hint = label("Use the default locations or choose a local SQLite file. Clear a field to disable that source. "
+                     "Nexus requires a decrypted export from its Privacy settings.", "muted")
         hint.setWordWrap(True)
-        sources.addWidget(hint)
+        companions.addWidget(hint)
         behavior = panel(content, "Startup and updates")
         self.startup = QCheckBox("Start in the tray when I sign in to Windows")
         self.startup.setChecked(self.config.get("startup", True))
@@ -615,7 +618,7 @@ class App(QMainWindow):
         connection.addWidget(button("Save LAN settings", self.save_lan, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
         local_data = panel(content, "What gets shared")
         description = label("Sync shares world visits and player activity. Pairing encrypts the network exchange. "
-                            "Each PC keeps a local copy and rebuilds its reports. Raw VRChat logs, VRCX databases, "
+                            "Each PC keeps a local copy and rebuilds its reports. Raw VRChat logs, companion databases, "
                             "account data, and settings stay on their original PC.", "muted")
         description.setWordWrap(True)
         local_data.addWidget(description)
@@ -800,24 +803,31 @@ class App(QMainWindow):
         if selected:
             self.logs.setText(selected)
 
-    def pick_vrcx(self):
-        selected, _ = QFileDialog.getOpenFileName(self, "Choose VRCX.sqlite3", self.vrcx.text(),
-                                                  "SQLite databases (*.sqlite3);;All files (*)")
+    def pick_database(self, key):
+        field = self.history_fields[key]
+        selected, _ = QFileDialog.getOpenFileName(self, f"Choose {HISTORY_SOURCES[key].name} database", field.text(),
+                                                  "SQLite databases (*.sqlite3 *.sqlite *.db);;All files (*)")
         if selected:
-            self.vrcx.setText(selected)
+            field.setText(selected)
 
     def save(self):
         logs = Path(self.logs.text().strip() or DEFAULT_LOGS)
-        vrcx = self.vrcx.text().strip()
-        if vrcx and Path(vrcx).is_dir():
-            vrcx = str(Path(vrcx) / "VRCX.sqlite3")
         if not logs.is_dir() and logs != DEFAULT_LOGS:
             QMessageBox.warning(self, "VRChat logs", "Choose an existing folder for VRChat logs.")
             return
-        if vrcx and not Path(vrcx).is_file() and Path(vrcx) != DEFAULT_VRCX:
-            QMessageBox.warning(self, "VRCX database", "Choose VRCX.sqlite3 or clear the field.")
-            return
-        config = dict(self.config, logs=str(logs), vrcx=vrcx, startup=self.startup.isChecked(),
+        databases = {}
+        for key, field in self.history_fields.items():
+            value = field.text().strip()
+            if value:
+                path = Path(value)
+                if path.is_dir():
+                    path /= HISTORY_SOURCES[key].filename
+                if not path.is_file() and path != self.history_defaults.get(key):
+                    QMessageBox.warning(self, HISTORY_SOURCES[key].name, "Choose an existing database file or clear the field.")
+                    return
+                value = str(path)
+            databases[key] = value
+        config = dict(self.config, logs=str(logs), vrcx=databases["vrcx"], history_sources=databases, startup=self.startup.isChecked(),
                       updates=self.updates.isChecked(), theme=self.theme)
         try:
             if not os.getenv("VRC_REWIND_DATA"):
@@ -837,8 +847,8 @@ class App(QMainWindow):
 
     def worker(self):
         scanner = LogCollector()
-        archive, archive_error, archive_marker = {}, "", None
-        archive_path, archive_check, archive_read = None, 0, 0
+        history = HistoryCache()
+        archive, archive_paths, archive_check = {}, None, 0
         previous_display, last_event = None, None
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         try:
@@ -854,24 +864,14 @@ class App(QMainWindow):
                     rebuild = self.rebuild.is_set()
                     if rebuild:
                         self.rebuild.clear()
-                    path = Path(config["vrcx"]) if config.get("vrcx") else None
+                    paths = history_paths(config, self.history_defaults)
                     archive_changed = False
-                    if rebuild or path != archive_path or now >= archive_check:
-                        try:
-                            marker = database_signature(path)
-                            if marker != archive_marker or rebuild or now - archive_read >= 1800:
-                                fresh = vrcx_data(path)
-                                archive_changed = fresh != archive
-                                if archive_changed:
-                                    archive = fresh
-                                archive_marker, archive_read = marker, now
-                            archive_error = ""
-                        except (OSError, sqlite3.Error):
-                            if path != archive_path and archive:
-                                archive, archive_changed = {}, True
-                            archive_marker = None
-                            archive_error = "VRCX could not be read. Check the database in Settings."
-                        archive_path, archive_check = path, now + 30
+                    if rebuild or paths != archive_paths or now >= archive_check:
+                        fresh = history.refresh(paths, now, force=rebuild)
+                        archive_changed = fresh != archive
+                        if archive_changed:
+                            archive = fresh
+                        archive_paths, archive_check = paths, now + 30
                     delay = 12
                     try:
                         before = db.total_changes
@@ -908,9 +908,9 @@ class App(QMainWindow):
                             except OSError as error:
                                 self.dispatch.emit("notice", f"Could not write the HTML report. {error}")
                         status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                        display = (status, archive_error, today, scheduled)
+                        display = (status, history.errors, today, scheduled)
                         if live_changed or archive_changed or display != previous_display:
-                            self.dispatch.emit("data", (summary, recaps, archive, status, archive_error, display[3]))
+                            self.dispatch.emit("data", (summary, recaps, archive, status, history.errors, display[3]))
                         previous_display = display
                     except (OSError, sqlite3.Error) as error:
                         status = f"Could not read live activity. Retrying. {error}"
@@ -989,9 +989,22 @@ class App(QMainWindow):
             self.bars.set_values([count for _, count in bins])
             self.bars.setToolTip("Events by week" if self.period == "Yearly" else "Events by day")
         if history:
-            self.coverage.setText("   ·   ".join(f"{value:,} {name.lower()}" for name, value in history["counts"].items()))
-            self.fill(self.archive_worlds, history["worlds"])
-            self.archive_worlds.setVisible(bool(history["worlds"]))
+            selected = self.archive_source.currentData()
+            self.archive_source.blockSignals(True)
+            self.archive_source.clear()
+            for source in history:
+                self.archive_source.addItem(HISTORY_SOURCES[source].name, source)
+            self.archive_source.setCurrentIndex(max(0, self.archive_source.findData(selected)))
+            self.archive_source.blockSignals(False)
+            self.render_history_source()
+
+    def render_history_source(self, *_):
+        period = self.period, self.recap_date.currentData()
+        source = self.history.get(period, {}).get(self.archive_source.currentData())
+        if source:
+            self.coverage.setText("   ·   ".join(f"{value:,} {name.lower()}" for name, value in source["counts"].items()))
+            self.fill(self.archive_worlds, source["worlds"])
+            self.archive_worlds.setVisible(bool(source["worlds"]))
 
     def handle_message(self, action, value):
         if not self.ui_ready and action in {"data", "status", "lan-status", "update"}:

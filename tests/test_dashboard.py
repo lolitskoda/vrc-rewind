@@ -1,9 +1,11 @@
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from datetime import date
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -76,6 +78,45 @@ class DashboardTests(unittest.TestCase):
                     expected = {"mode": "file", "file": str(journal)}
                     self.assertEqual(json.loads(settings.read_text())["lan"], expected)
                     engine.return_value.configure.assert_called_with(expected)
+                finally:
+                    window.quit()
+                    window.deleteLater()
+
+    def test_companion_sources_stay_separate_in_dashboard_and_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            year = date.today().year - 1
+            paths = {"vrcx0": root / "VRCX-0.sqlite3", "vrcs": root / "VRCS.sqlite3"}
+            for key, path in paths.items():
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE gamelog_location(created_at, world_name)")
+                    db.execute("INSERT INTO gamelog_location VALUES (?,?)", (f"{year}-11-16T18:00:00Z", key))
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({
+                "logs": str(root), "updates": False, "startup": False,
+                "history_sources": {key: str(path) for key, path in paths.items()},
+            }), encoding="utf-8")
+            with (
+                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=root / "rewinds"),
+                patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+            ):
+                window = app.App(self.qt)
+                try:
+                    loop = QEventLoop()
+                    window.dispatch.connect(lambda action, _: loop.quit() if action == "data" else None)
+                    QTimer.singleShot(3500, loop.quit)
+                    loop.exec()
+                    window.show_page(1)
+                    window.select_period("Yearly")
+                    window.recap_date.setCurrentIndex(window.recap_date.findData(f"{year}-01-01"))
+                    self.assertEqual(window.archive_source.count(), 2)
+                    for key in paths:
+                        window.archive_source.setCurrentIndex(window.archive_source.findData(key))
+                        self.assertEqual(window.archive_worlds.item(0, 0).text(), key)
+                        self.assertEqual(window.archive_worlds.item(0, 1).text(), "1")
+                    text = (root / "rewinds" / f"yearly-{year}-01-01.html").read_text(encoding="utf-8")
+                    self.assertIn("VRCX-0 history", text)
+                    self.assertIn("VRCS history", text)
                 finally:
                     window.quit()
                     window.deleteLater()

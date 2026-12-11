@@ -20,13 +20,18 @@ class ReportTests(unittest.TestCase):
 
     def test_report_is_escaped_offline_and_skips_rewriting(self):
         live = (1, 1, 0, 1, [("<script>& World", 1)], {"2026-12-09": 1})
-        history = {"counts": {"World visits": 2}, "worlds": [("A & B", 2)]}
+        history = {
+            "vrcx": {"counts": {"World visits": 2}, "worlds": [("A & B", 2)]},
+            "vrcx_ng": {"counts": {"Feed events": 2}, "worlds": []},
+        }
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             output = save_report(root, "Weekly", "2026-12-07", live, history)
             content = output.read_text(encoding="utf-8")
             self.assertIn("&lt;script&gt;&amp; World", content)
             self.assertIn("A &amp; B", content)
+            self.assertIn("VRCX history", content)
+            self.assertIn("VRCX-NG history", content)
             self.assertNotIn("<script", content)
             self.assertNotIn("https://", content)
             with patch.object(Path, "write_text", side_effect=AssertionError("Unchanged report was rewritten")):

@@ -1,10 +1,10 @@
 # VRC Rewind
 
-VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard from your local VRChat logs and shows yearly summaries from an optional VRCX database.
+VRC Rewind is a Windows tray app made with Codex. It builds a live dashboard from your local VRChat logs and summarizes optional companion databases in weekly, monthly, and yearly rewinds.
 
 1. Download and run `VRCRewind-Setup.exe` from [GitHub Releases](https://github.com/lolitskoda/vrc-rewind/releases). Choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. If you have v1.0.1 or earlier, run Setup once to switch to Setup-based updates.
 2. Open it and confirm the VRChat log folder. The default is `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`. Browse to the folder that contains `output_log*.txt` if yours is elsewhere.
-3. For historical rewinds, select `VRCX.sqlite3`. The usual location is `%APPDATA%\VRCX`. Leave the field blank to use live activity alone.
+3. For historical rewinds, check **Settings → Companion databases**. The default paths are filled in where known. Browse to an alternate file or clear a field to disable that source.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
 
 Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. Themes change the desktop dashboard. Exported HTML reports keep their own styling.
@@ -17,9 +17,21 @@ Live collection starts with the logs still on disk and remembers its position as
 
 If Rewind was closed or the PC was asleep, it generates overdue reports when it next runs. You can still open or generate a report on demand in the Rewinds tab. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
-Live activity and VRCX summaries are displayed separately so overlapping data stays distinguishable. The reports show activity totals, top worlds by visits, and game-log counts where the VRCX database has them.
+Live activity and each companion's summaries appear separately so overlapping history is never added together.
 
-Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens the VRCX database read-only. The app uses the internet to check this repository and download updates. With automatic updates enabled, it checks at launch and every six hours, verifies Setup against the published SHA-256 checksum, and restarts after a per-user update. You can turn this off in Settings.
+| Companion | Default file or import |
+| --- | --- |
+| [VRCX](https://github.com/vrcx-team/VRCX/wiki) | `%APPDATA%\VRCX\VRCX.sqlite3` |
+| [VRCX-0](https://github.com/Map1en/VRCX-0) | `%APPDATA%\VRCX-0\VRCX-0.sqlite3`, or its configured data folder |
+| [VRCS](https://nyxall.com/docs/vrcs/troubleshooting) | `%APPDATA%\VRCS\VRCS.sqlite3` with VRCX-compatible game-log tables. Older versions use the VRCX path. |
+| [VRCNext](https://github.com/shinyflvre/VRCNext) | `%APPDATA%\VRCNext\VRCNData.db`. Browse to a secondary account file if desired. |
+| [VRCTimeline](https://github.com/tsugu233/VRCTimeline) | `%APPDATA%\VRCTimeline\vrchat_activity.db` or `vrctimeline.db`. |
+| [vrclog-companion](https://github.com/vrclog/vrclog-companion) | `%LOCALAPPDATA%\vrclog\vrclog.sqlite`. Rewind counts recorded join and player observations. |
+| [VRChat Activity Tools](https://github.com/nukora/VRChatActivityTools) | Browse to the logger's `VRChatActivityLog.db`. |
+| [VRCX-NG](https://github.com/kurashizu/vrcx-ng) | Browse to `vrcx-ng.db` in that app's data folder. Rewind shows feed and notification counts. |
+| [Nexus](https://github.com/LunoviaVR/Nexus) | In Nexus, use **Settings → Privacy → Export decrypted copy**, then select the exported SQLite file. |
+
+Activity stays on your computer by default. Rewind stores activity and settings under `%LOCALAPPDATA%\VRCRewind` and opens companion databases read-only. The app uses the internet to check this repository and download updates. With automatic updates enabled, it checks at launch and every six hours, verifies Setup against the published SHA-256 checksum, and restarts after a per-user update. You can turn this off in Settings.
 
 If you upgraded from a portable build, Rewind offers Windows Setup when no installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
 
@@ -33,7 +45,7 @@ An all-users installation shares the program and Start menu shortcut. Each Windo
 
 Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
 
-LAN sync shares recorded world visits and player activity. Raw logs, VRCX databases, VRCX-only history, account data, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
+LAN sync shares recorded world visits and player activity. Raw logs, companion databases, companion-only history, account data, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
 
 ### Use a shared file instead
 

@@ -1,0 +1,137 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from history_sources import HistoryCache, default_source_paths, history_paths, read_history
+
+
+class HistorySourcesTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def create(self, filename, script):
+        path = self.root / filename
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(script)
+        return path
+
+    def test_vrcx_variants_share_the_game_log_schema(self):
+        path = self.create("history.sqlite3", """
+            CREATE TABLE gamelog_location(created_at, world_name, owner_id);
+            CREATE TABLE gamelog_join_leave(created_at, type, display_name, owner_id);
+            INSERT INTO gamelog_location VALUES ('2026-11-12T18:00:00Z', 'Skyline', 1);
+            INSERT INTO gamelog_join_leave VALUES ('2026-11-12T18:01:00Z', 'OnPlayerJoined', 'Example', 1);
+        """)
+        for key in ("vrcx", "vrcx0", "vrcs"):
+            result = read_history(key, path)[("Monthly", "2026-11-01")]
+            self.assertEqual(result["counts"], {"World visits": 1, "Player events": 1})
+            self.assertEqual(result["worlds"], [("Skyline", 1)])
+
+    def test_vrcnext_counts_only_instance_joins_as_visits(self):
+        path = self.create("VRCNData.db", """
+            CREATE TABLE events(timestamp, type, world_name);
+            CREATE TABLE friend_events(timestamp, type);
+            INSERT INTO events VALUES
+              ('2026-11-12T18:00:00Z', 'instance_join', 'Town'),
+              ('2026-11-12T18:01:00Z', 'photo', 'Town'),
+              ('2026-11-12T18:02:00Z', 'first_meet', 'Town');
+            INSERT INTO friend_events VALUES ('2026-11-12T18:00:00Z', 'gps');
+        """)
+        metadata = read_history("vrcnext", path)[("Monthly", "2026-11-01")]
+        self.assertEqual(metadata["worlds"], [("Town", 1)])
+        self.assertEqual(metadata["counts"], {"World visits": 1, "Recorded encounters": 1, "Friend events": 1})
+
+    def test_nexus_and_vrcx_ng_convert_epoch_milliseconds(self):
+        stamp = int(datetime(2026, 11, 12, 18, tzinfo=timezone.utc).timestamp() * 1000)
+        nexus = self.create("nexus-export.sqlite3", f"""
+            CREATE TABLE gamelog_location(ts, world_name);
+            CREATE TABLE gamelog_event(ts, kind);
+            CREATE TABLE presence(joined_ts);
+            INSERT INTO gamelog_location VALUES ({stamp}, 'Island');
+            INSERT INTO gamelog_event VALUES ({stamp}, 'join');
+            INSERT INTO presence VALUES ({stamp});
+        """)
+        ng = self.create("vrcx-ng.db", f"""
+            CREATE TABLE feed_events(created_at, world_name);
+            CREATE TABLE notifications(created_at);
+            INSERT INTO feed_events VALUES ({stamp}, 'Friend location');
+            INSERT INTO notifications VALUES ({stamp});
+        """)
+        week = "Weekly", "2026-11-08"
+        self.assertEqual(read_history("nexus", nexus)[week]["worlds"], [("Island", 1)])
+        self.assertEqual(read_history("nexus", nexus)[week]["counts"],
+                         {"World visits": 1, "Game events": 1, "Presence records": 1})
+        self.assertEqual(read_history("vrcx_ng", ng)[week],
+                         {"counts": {"Feed events": 1, "Notifications": 1}, "worlds": []})
+
+    def test_vrctimeline_and_activity_tools_keep_local_calendar_dates(self):
+        timeline = self.create("vrchat_activity.db", """
+            CREATE TABLE WorldVisits(JoinedAt, WorldName);
+            CREATE TABLE PlayerSessions(JoinedAt);
+            INSERT INTO WorldVisits VALUES ('2026-11-01 00:05:00', 'Rooftop');
+            INSERT INTO PlayerSessions VALUES ('2026-11-01 00:07:00');
+        """)
+        legacy = self.create("VRChatActivityLog.db", """
+            CREATE TABLE ActivityLogs(Timestamp, WorldName, ActivityType INTEGER);
+            INSERT INTO ActivityLogs VALUES
+              ('2026-11-01 00:05:00', 'Bridge', 0),
+              ('2026-11-01 00:07:00', NULL, 1),
+              ('2026-11-01 00:08:00', NULL, 2);
+        """)
+        month = "Monthly", "2026-11-01"
+        self.assertEqual(read_history("vrctimeline", timeline)[month],
+                         {"counts": {"World visits": 1, "Player sessions": 1}, "worlds": [("Rooftop", 1)]})
+        self.assertEqual(read_history("activity_tools", legacy)[month],
+                         {"counts": {"World visits": 1, "Player encounters": 1}, "worlds": [("Bridge", 1)]})
+
+    def test_vrclog_reads_selected_observation_types_without_payload(self):
+        path = self.create("vrclog.sqlite", """
+            CREATE TABLE observations(occurred_at, type, payload_json);
+            INSERT INTO observations VALUES
+              ('2026-11-12T18:00:00Z', 'world.joining_observed', '{"world":"Test"}'),
+              ('2026-11-12T18:00:00Z', 'world.entering_observed', ''),
+              ('2026-11-12T18:00:00Z', 'player.joined', ''),
+              ('2026-11-12T18:00:00Z', 'player.left', ''),
+              ('2026-11-12T18:00:00Z', 'media.resource_resolved', '');
+        """)
+        result = read_history("vrclog", path)[("Monthly", "2026-11-01")]
+        self.assertEqual(result, {"counts": {"World join observations": 1, "Player events": 2}, "worlds": []})
+
+    def test_defaults_follow_vrcx0_pointer_and_keep_legacy_config(self):
+        default = self.root / "VRCX-0"
+        default.mkdir()
+        custom = self.root / "custom profile"
+        custom.mkdir()
+        database = custom / "VRCX-0.sqlite3"
+        database.touch()
+        (default / "VRCX-0.data-dir.json").write_text(json.dumps({"data_dir": str(custom)}))
+        defaults = default_source_paths(self.root, self.root / "Local")
+        self.assertEqual(defaults["vrcx0"], database)
+        self.assertEqual(defaults["vrclog"], self.root / "Local" / "vrclog" / "vrclog.sqlite")
+        legacy = str(self.root / "older.sqlite3")
+        self.assertEqual(history_paths({"vrcx": legacy}, defaults)["vrcx"], Path(legacy))
+        self.assertIsNone(history_paths({"vrcx": legacy, "history_sources": {"vrcx": ""}}, defaults)["vrcx"])
+        self.assertNotIn("nexus", defaults)
+        self.assertNotIn("vrcx_ng", defaults)
+
+    def test_bad_companion_does_not_block_another_and_the_file_is_read_only(self):
+        good = self.create("VRCX-0.sqlite3", """
+            CREATE TABLE gamelog_location(created_at, world_name);
+            INSERT INTO gamelog_location VALUES ('2026-11-12T18:00:00Z', 'Town');
+        """)
+        invalid = self.root / "nexus.db"
+        invalid.write_bytes(b"unreadable fixture")
+        before = good.read_bytes()
+        cache = HistoryCache()
+        data = cache.refresh({"vrcx0": good, "nexus": invalid}, 0)
+        self.assertIn("vrcx0", data[("Yearly", "2026-01-01")])
+        self.assertIn("Nexus needs a readable SQLite export", cache.errors)
+        self.assertEqual(good.read_bytes(), before)
+        self.assertEqual(invalid.read_bytes(), b"unreadable fixture")
+        self.assertEqual(cache.refresh({"nexus": invalid}, 30), {})

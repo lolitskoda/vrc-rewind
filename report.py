@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from html import escape
+from history_sources import HISTORY_SOURCES
 from recap_schedule import period_deadline
 
 
@@ -31,17 +32,20 @@ def cards(pairs):
     ) + "</div>"
 
 
-def render_report(period, stamp, live, vrcx):
+def render_report(period, stamp, live, history):
     start = date.fromisoformat(stamp)
     end = period_deadline(period, start) - timedelta(days=1)
     title = f"Your {dict(Weekly='week', Monthly='month', Yearly='year')[period]} in VRChat"
     dates = f"{start:%b %d, %Y} – {end:%b %d, %Y}"
-    vrcx_section = ""
-    if vrcx:
-        vrcx_section = f"""
-        <section id="vrcx"><h2>VRCX history</h2>
-        {cards(vrcx['counts'].items())}
-        {world_table(vrcx['worlds'])}</section>"""
+    history_sections = []
+    history_links = []
+    for key, data in (history or {}).items():
+        name = escape(HISTORY_SOURCES[key].name)
+        anchor = f"history-{key}"
+        worlds = world_table(data["worlds"]) if "World visits" in data["counts"] else ""
+        history_sections.append(f'<section class="companion" id="{anchor}"><h2>{name} history</h2>'
+                                f'{cards(data["counts"].items())}{worlds}</section>')
+        history_links.append(f'<a href="#{anchor}">{name}</a>')
     live_section = ""
     if live is not None:
         visits, world_count, players, active_days, worlds, day_counts = live
@@ -61,15 +65,14 @@ def render_report(period, stamp, live, vrcx):
         <tbody>{''.join(f'<tr><td>{day}</td><td>{count:,}</td></tr>' for day, count in bins)}</tbody></table></details></section>
         <section id="worlds"><h2>Worlds</h2><p>Top worlds by visits in VRChat logs</p>
         {world_table(worlds)}</section>"""
-    elif vrcx:
-        headline = cards(vrcx["counts"].items())
+    elif history_sections:
+        headline = "<p>See the companion history below.</p>"
     else:
         headline = "<p>No activity was recorded for this period.</p>"
     nav = []
     if live_section:
         nav += ['<a href="#activity">Activity</a>', '<a href="#worlds">Worlds</a>']
-    if vrcx_section:
-        nav += ['<a href="#vrcx">VRCX history</a>']
+    nav += history_links
     nav.append('<a href="#coverage">Data coverage</a>')
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -77,16 +80,16 @@ def render_report(period, stamp, live, vrcx):
 <body><div class="frame"><div class="masthead"><b>VRC REWIND</b><span>{period} recap</span></div>
 <nav aria-label="Report sections">{''.join(nav)}</nav>
 <main><header><p>{dates}</p><h1>{title}</h1>{headline}</header>
-{live_section}{vrcx_section}
+{live_section}{''.join(history_sections)}
 <section id="coverage"><h2>Data coverage</h2>
-<p>Counts reflect activity available in your local database, including any records synced from other PCs. VRChat logs and VRCX history may overlap and appear separately.</p>
+<p>Counts reflect activity available on this PC, including any records synced from other PCs. VRChat logs and companion databases may overlap. Their totals appear separately.</p>
 <p>This file works offline and contains no remote assets.</p></section></main></div></body></html>"""
 
 
-def save_report(folder, period, stamp, live, vrcx):
+def save_report(folder, period, stamp, live, history):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{period.lower()}-{stamp}.html"
-    content = render_report(period, stamp, live, vrcx)
+    content = render_report(period, stamp, live, history)
     if not path.exists() or path.read_text(encoding="utf-8") != content:
         temporary = path.with_suffix(".tmp")
         temporary.write_text(content, encoding="utf-8")
@@ -117,7 +120,7 @@ h2{font-size:clamp(23px,3vw,34px);line-height:1.1;letter-spacing:-.04em}
 .metrics span{display:block;font-size:.86rem;margin-top:4px}
 #activity{grid-column:span 7;background:#22312c;--accent:#bfe489}
 #worlds{grid-column:span 5;background:#392932}
-#vrcx,#coverage{grid-column:1/-1;background:#28243c}
+.companion,#coverage{grid-column:1/-1;background:#28243c}
 #coverage{background:#212432}
 .chart{display:flex;gap:3px;align-items:end;height:115px;margin:18px 0}
 .chart span{flex:1;min-width:0;height:calc(3px + var(--level) * 100px);border-radius:3px 3px 0 0;background:var(--accent)}

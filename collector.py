@@ -6,14 +6,12 @@ import re
 import sqlite3
 import uuid
 from collections import Counter, defaultdict
-from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
 from recap_schedule import recap_periods
 
 DEFAULT_LOGS = Path.home() / "AppData/LocalLow/VRChat/VRChat"
-DEFAULT_VRCX = Path(os.environ["APPDATA"]) / "VRCX/VRCX.sqlite3"
 STAMP = re.compile(r"^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\s+\w+\s+-\s+\[(Behaviour|RoomManager|NetworkManager|Player)\]\s+(.*)$")
 WORLD = re.compile(r"Joining (wrld_[\w-]+)")
 PERSON = re.compile(r"OnPlayer(Joined|Left) (.+?)(?: \((usr_[\w-]+)\))?$")
@@ -225,41 +223,3 @@ def live_data(db, include_recaps=False):
         for period, (world_counts, players, calendar) in periods.items()
     }
     return summary, recaps
-
-
-def vrcx_data(path):
-    if not path or not path.is_file():
-        return {}
-    result = {}
-    world_totals = defaultdict(Counter)
-    days = {}
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, label in (("gamelog_location", "World visits"), ("gamelog_join_leave", "Player events"),
-                             ("gamelog_video_play", "Video events"), ("gamelog_event", "Game events"),
-                             ("gamelog_portal_spawn", "Portals")):
-            if table not in tables:
-                continue
-            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-            if "created_at" not in columns:
-                continue
-            name_column = "world_name" if table == "gamelog_location" and "world_name" in columns else "NULL"
-            rows = db.execute(f"SELECT date(created_at, 'localtime'), {name_column}, count(*) "
-                              f"FROM {table} GROUP BY 1,2")
-            for day, name, count in rows:
-                if not day:
-                    continue
-                if day not in days:
-                    try:
-                        day_value = date.fromisoformat(day)
-                        days[day] = list(recap_periods(day_value)) if 2 <= day_value.year <= 9998 else []
-                    except ValueError:
-                        days[day] = []
-                for key in days[day]:
-                    counts = result.setdefault(key, {"counts": {}, "worlds": []})["counts"]
-                    counts[label] = counts.get(label, 0) + count
-                    if isinstance(name, str) and name.strip():
-                        world_totals[key][name] += count
-    for key, totals in world_totals.items():
-        result[key]["worlds"] = totals.most_common(20)
-    return result

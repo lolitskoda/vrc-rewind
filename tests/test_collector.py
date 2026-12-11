@@ -5,7 +5,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from collector import LogCollector, live_data, merge_event, open_store, parse, share_record, vrcx_data
+from collector import LogCollector, live_data, merge_event, open_store, parse, share_record
+from history_sources import read_history
 
 
 def log(message, stamp="2026.12.09 12:00:00"):
@@ -114,7 +115,7 @@ class VrcxTests(unittest.TestCase):
                 ])
                 db.execute("INSERT INTO gamelog_join_leave VALUES ('2026-12-09T15:00:00')")
             before = path.read_bytes()
-            result = vrcx_data(path)
+            result = read_history("vrcx", path)
             for key in (("Weekly", "2026-12-06"), ("Monthly", "2026-12-01")):
                 self.assertEqual(result[key]["counts"], {"World visits": 3, "Player events": 1})
                 self.assertEqual(result[key]["worlds"], [("Town", 2)])
