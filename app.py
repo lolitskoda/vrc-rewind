@@ -1,4 +1,6 @@
 import ctypes
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -7,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -23,12 +26,77 @@ from PIL import Image, ImageDraw
 
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, vrcx_data
 
-VERSION = (0, 1, 0)
+VERSION = (0, 2, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
 STARTUP = r"Software\Microsoft\Windows\CurrentVersion\Run"
+UPDATE_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$exe = $env:VRC_REWIND_UPDATE_EXE
+$download = $env:VRC_REWIND_UPDATE_FILE
+$backup = "$download.previous"
+try {
+    Wait-Process -Id ([int]$env:VRC_REWIND_UPDATE_PID) -Timeout 30 -ErrorAction SilentlyContinue
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        try {
+            [System.IO.File]::Replace($download, $exe, $backup)
+            break
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 39) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($env:VRC_REWIND_UPDATE_BACKGROUND -eq 'yes') {
+        Start-Process -FilePath $exe -ArgumentList '--background'
+    } else {
+        Start-Process -FilePath $exe
+    }
+    Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
+} catch {
+    $_ | Out-File -LiteralPath $env:VRC_REWIND_UPDATE_LOG -Append
+    if (Test-Path -LiteralPath $backup) {
+        [System.IO.File]::Replace($backup, $exe, $null)
+    }
+    Start-Process -FilePath $exe -ArgumentList '--skip-update'
+} finally {
+    Remove-Item -LiteralPath $download -ErrorAction SilentlyContinue
+}
+exit 0
+"""
+
+
+def stage_update(release, tag, executable):
+    url = f"{RELEASES}/download/{tag}/VRCRewind.exe"
+    asset = next((entry for entry in release.get("assets", [])
+                  if entry.get("browser_download_url") == url and entry.get("name") == "VRCRewind.exe"), {})
+    digest = asset.get("digest") or ""
+    size = asset.get("size") or 0
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or not 0 < size <= 128 * 1024 * 1024:
+        raise ValueError("GitHub has not provided a verifiable Windows executable.")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=executable.parent, prefix=".vrc-rewind-", suffix=".update",
+                                         delete=False) as output:
+            staged = Path(output.name)
+            request = Request(url, headers={"User-Agent": "VRC-Rewind", "Accept": "application/octet-stream"})
+            checksum = hashlib.sha256()
+            with urlopen(request, timeout=30) as response:
+                remaining = size
+                while chunk := response.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("The update was larger than expected.")
+                    checksum.update(chunk)
+                    output.write(chunk)
+            if remaining or f"sha256:{checksum.hexdigest()}" != digest:
+                raise ValueError("The update did not match GitHub’s checksum.")
+        return staged
+    except Exception:
+        if staged:
+            staged.unlink(missing_ok=True)
+        raise
 
 
 def icon_image():
@@ -73,6 +141,7 @@ class App:
         self.changed = threading.Event()
         self.stop = threading.Event()
         self.history = {}
+        self.checking = False
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -91,8 +160,8 @@ class App:
             self.root.withdraw()
         threading.Thread(target=self.worker, daemon=True).start()
         self.root.after(250, self.pump)
-        if self.config.get("updates", True):
-            self.root.after(1800, lambda: self.check_updates(False))
+        if "--skip-update" not in sys.argv:
+            self.root.after(1800, self.periodic_update)
 
     def make_ui(self):
         tk.Label(self.root, text="VRC Rewind", font=("Segoe UI Semibold", 30), bg="#101827",
@@ -131,7 +200,7 @@ class App:
         ttk.Label(self.settings, text="Select the folder containing output_log files and the VRCX.sqlite3 file. "
                   "Clear the VRCX field to skip it. Activity stays on this PC.", wraplength=650).pack(anchor="w", pady=8)
         ttk.Checkbutton(self.settings, text="Start in the tray when I sign in to Windows", variable=self.startup).pack(anchor="w", pady=4)
-        ttk.Checkbutton(self.settings, text="Check GitHub for releases at launch", variable=self.updates).pack(anchor="w", pady=4)
+        ttk.Checkbutton(self.settings, text="Automatically install updates from GitHub", variable=self.updates).pack(anchor="w", pady=4)
         ttk.Button(self.settings, text="Save and start collecting", command=self.save).pack(anchor="w", pady=12)
         ttk.Button(self.settings, text="Check for updates", command=lambda: self.check_updates(True)).pack(anchor="w")
         self.update_label = ttk.Button(self.settings, text="Open GitHub releases", command=lambda: webbrowser.open(RELEASES))
@@ -221,7 +290,16 @@ class App:
         except sqlite3.Error as error:
             self.queue.put(("status", f"Could not open local activity storage. {error}"))
 
+    def periodic_update(self):
+        if self.config.get("updates", True):
+            self.check_updates(False)
+        self.root.after(6 * 60 * 60 * 1000, self.periodic_update)
+
     def check_updates(self, manual):
+        if self.checking:
+            return
+        self.checking = True
+
         def check():
             try:
                 request = Request(f"https://api.github.com/repos/{REPO}/releases/latest",
@@ -232,16 +310,48 @@ class App:
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
-                    self.queue.put(("update", tag))
+                    if getattr(sys, "frozen", False):
+                        staged = stage_update(release, tag, Path(sys.executable))
+                        self.queue.put(("install", (tag, staged, manual)))
+                    else:
+                        self.queue.put(("update", tag))
                 elif manual:
                     self.queue.put(("notice", "You’re running the latest published version."))
             except HTTPError as error:
                 if manual:
                     self.queue.put(("notice", "No release is published yet." if error.code == 404 else "GitHub could not be reached."))
             except (OSError, ValueError):
+                logging.exception("GitHub update failed")
                 if manual:
-                    self.queue.put(("notice", "GitHub could not be reached."))
+                    self.queue.put(("notice", "Could not verify or install the update. You can download it from GitHub Releases."))
+            finally:
+                self.queue.put(("update-done", None))
         threading.Thread(target=check, daemon=True).start()
+
+    def install(self, tag, staged, manual):
+        if not manual and not self.config.get("updates", True):
+            staged.unlink(missing_ok=True)
+            return
+        environment = os.environ.copy()
+        environment.update(
+            VRC_REWIND_UPDATE_EXE=sys.executable,
+            VRC_REWIND_UPDATE_FILE=str(staged),
+            VRC_REWIND_UPDATE_PID=str(os.getpid()),
+            VRC_REWIND_UPDATE_BACKGROUND="yes" if self.root.state() == "withdrawn" else "no",
+            VRC_REWIND_UPDATE_LOG=str(DATA / "app.log"),
+            PYINSTALLER_RESET_ENVIRONMENT="1",
+        )
+        encoded = base64.b64encode(UPDATE_SCRIPT.encode("utf-16-le")).decode("ascii")
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        try:
+            subprocess.Popen([str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                             env=environment, creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            logging.exception("Could not start update installer")
+            self.queue.put(("notice", f"Could not install {tag}. You can download it from GitHub Releases."))
+            return
+        self.queue.put(("quit", None))
 
     @staticmethod
     def fill(table, rows):
@@ -300,6 +410,10 @@ class App:
                     messagebox.showinfo("VRC Rewind update", f"{value} is available on GitHub Releases.", parent=self.root)
             elif action == "notice":
                 messagebox.showinfo("VRC Rewind updates", value, parent=self.root)
+            elif action == "install":
+                self.install(*value)
+            elif action == "update-done":
+                self.checking = False
         self.root.after(250, self.pump)
 
 
