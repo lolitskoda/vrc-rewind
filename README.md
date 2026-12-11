@@ -38,3 +38,9 @@ Rewind uses the file to exchange activity while keeping a separate local databas
 On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The portable executable is built at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
 To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow builds and publishes the installer and portable executable to GitHub Releases when that version is new.
+
+## Test and benchmark
+
+Run `python -m unittest discover -s tests -v` to exercise log parsing and migration, VRCX aggregation, HTML reports, the dashboard, both sync modes, and update verification. Tests use temporary data and loopback only. The release workflow also starts the portable executable and verifies both current-user and all-users installations on a Windows runner before publishing.
+
+Run `python -m tests.benchmark` on Windows for a synthetic comparison with 400 log files and 100,000 events. It reports the median unchanged scan, the time to aggregate activity, peak Python allocations during aggregation, and the activity count.

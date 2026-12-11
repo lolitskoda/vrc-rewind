@@ -1,6 +1,7 @@
-import os
 import hashlib
+import heapq
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -21,25 +22,28 @@ def parse(line):
     if not match:
         return None
     stamp, _, message = match.groups()
+    world = WORLD.match(message)
+    if world:
+        record = "visit", world[1], ""
+    elif message.startswith("Entering Room: "):
+        record = "next-name", "", message[15:]
+    elif message.startswith("Joining or Creating Room: "):
+        record = "name", "", message[26:]
+    elif person := PERSON.fullmatch(message):
+        record = person[1].lower(), person[3] or person[2], person[2]
+    elif message.endswith('" is local') and message.startswith('Initialized PlayerAPI "'):
+        record = "self", "", message.split('"', 2)[1]
+    elif message.startswith(("OnPlayerLeftRoom", "OnApplicationQuit")):
+        record = "exit", "", ""
+    else:
+        return None
+    at = stamp.replace(".", "-").replace(" ", "T")
     try:
-        at = datetime.strptime(stamp, "%Y.%m.%d %H:%M:%S").isoformat()
+        if not 2 <= datetime.fromisoformat(at).year <= 9998:
+            return None
     except ValueError:
         return None
-    world = WORLD.match(message)
-    person = PERSON.fullmatch(message)
-    if world:
-        return at, "visit", world[1], ""
-    if message.startswith("Entering Room: "):
-        return at, "next-name", "", message[15:]
-    if message.startswith("Joining or Creating Room: "):
-        return at, "name", "", message[26:]
-    if person:
-        return at, person[1].lower(), person[3] or person[2], person[2]
-    if message.endswith('" is local') and message.startswith('Initialized PlayerAPI "'):
-        return at, "self", "", message.split('"', 2)[1]
-    if message.startswith(("OnPlayerLeftRoom", "OnApplicationQuit")):
-        return at, "exit", "", ""
-    return None
+    return at, *record
 
 
 def open_store(path):
@@ -60,6 +64,7 @@ def open_store(path):
             key TEXT NOT NULL, label TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS shared_stream ON shared_events(stream, offset, stamp);
+        CREATE INDEX IF NOT EXISTS shared_self ON shared_events(stream, label) WHERE kind='self';
         CREATE TABLE IF NOT EXISTS sync_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS file_seen (
             journal TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY (journal, identity)
@@ -77,9 +82,12 @@ def open_store(path):
 
 
 def share_record(file, offset, event):
-    stamp, kind, key, label = event
     filename = Path(file.rsplit("|", 1)[0]).name.casefold()
-    stream = hashlib.sha256(filename.encode()).hexdigest()
+    return normalized_record(hashlib.sha256(filename.encode()).hexdigest(), offset, event)
+
+
+def normalized_record(stream, offset, event):
+    stamp, kind, key, label = event
     return stream, offset, stamp, kind, key[:512], label[:1024]
 
 
@@ -90,34 +98,60 @@ def merge_event(db, record):
     return identity
 
 
-def collect(db, folder):
-    files = sorted(folder.glob("output_log*.txt"))
-    for path in files:
+def signature(info):
+    return info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+class LogCollector:
+    def __init__(self):
+        self.folder = None
+        self.observed = {}
+
+    def collect(self, db, folder):
+        if self.folder != folder:
+            self.folder = folder
+            self.observed.clear()
+        count = 0
+        observed = {}
         try:
-            with path.open("rb") as stream, db:
-                info = os.fstat(stream.fileno())
-                identity = f"{path.resolve()}|{info.st_ctime_ns}"
-                last = db.execute("SELECT offset FROM progress WHERE file=?", (identity,)).fetchone()
-                offset = last[0] if last else 0
-                if offset > info.st_size:
-                    db.execute("DELETE FROM events WHERE file=?", (identity,))
-                    offset = 0
-                stream.seek(offset)
-                while stream.tell() < info.st_size:
-                    start = stream.tell()
-                    line = stream.readline()
-                    if not line.endswith(b"\n"):
-                        break
-                    offset = stream.tell()
-                    event = parse(line.decode("utf-8-sig", errors="replace"))
-                    if event:
-                        db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?)", (identity, start, *event))
-                        merge_event(db, share_record(identity, start, event))
-                if last is None or offset != last[0]:
-                    db.execute("INSERT OR REPLACE INTO progress VALUES (?,?)", (identity, offset))
-        except (PermissionError, FileNotFoundError):
-            continue
-    return len(files)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not entry.name.lower().startswith("output_log") or not entry.name.lower().endswith(".txt"):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        count += 1
+                        marker = signature(entry.stat())
+                        if self.observed.get(entry.name) != marker:
+                            marker = self.read_file(db, Path(entry.path))
+                        observed[entry.name] = marker
+                    except (PermissionError, FileNotFoundError):
+                        continue
+        except FileNotFoundError:
+            pass
+        self.observed = observed
+        return count
+
+    @staticmethod
+    def read_file(db, path):
+        with path.open("rb") as stream, db:
+            info = os.fstat(stream.fileno())
+            identity = f"{path.resolve()}|{info.st_ctime_ns}"
+            last = db.execute("SELECT offset FROM progress WHERE file=?", (identity,)).fetchone()
+            offset = last[0] if last and last[0] <= info.st_size else 0
+            stream.seek(offset)
+            stream_id = hashlib.sha256(path.name.casefold().encode()).hexdigest()
+            while offset < info.st_size:
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    break
+                if event := parse(line.decode("utf-8-sig", errors="replace")):
+                    merge_event(db, normalized_record(stream_id, offset, event))
+                offset += len(line)
+            if last is None or offset != last[0]:
+                db.execute("INSERT OR REPLACE INTO progress VALUES (?,?)", (identity, offset))
+            return signature(info)
 
 
 def period_starts(day):
@@ -130,54 +164,63 @@ def period_starts(day):
 
 def live_data(db, include_recaps=False):
     events = db.execute("SELECT stream, stamp, kind, key, label FROM shared_events ORDER BY stream, offset, stamp")
-    rows = defaultdict(list)
-    for file, stamp, kind, key, label in events:
-        rows[file].append((stamp, kind, key, label))
-    names, visits, people, days, recent = {}, [], {}, set(), []
+    self_names = defaultdict(set)
+    for stream, label in db.execute("SELECT stream, label FROM shared_events WHERE kind='self'"):
+        self_names[stream].add(label)
+    names, worlds, people, days, recent = {}, Counter(), set(), set(), []
     periods = {}
     periods_by_day = {}
-    for events in rows.values():
-        own_names = {label for _, kind, _, label in events if kind == "self"}
-        world = pending = ""
-        for stamp, kind, key, label in events:
-            if kind == "next-name":
-                pending = label
-            elif kind == "name" and world:
-                names[world] = label
-            elif kind == "visit":
-                if pending:
-                    names[key] = pending
-                world, pending = key, ""
-                visits.append(key)
-                recent.append((stamp, kind, key))
-            elif kind == "exit":
-                world = pending = ""
-            elif kind in {"joined", "left"} and label not in own_names:
-                if kind == "joined":
-                    people[key] = label
-                recent.append((stamp, kind, label))
-            else:
-                continue
-            if kind != "visit" and (kind not in {"joined", "left"} or label in own_names):
-                continue
-            day = stamp[:10]
-            days.add(day)
-            if include_recaps:
-                if day not in periods_by_day:
-                    periods_by_day[day] = period_starts(date.fromisoformat(day))
-                for key_period in periods_by_day[day].items():
+    previous_stream = None
+    world = pending = ""
+    for stream, stamp, kind, key, label in events:
+        if stream != previous_stream:
+            previous_stream = stream
+            own_names = self_names.get(stream, ())
+            world = pending = ""
+        if kind == "next-name":
+            pending = label
+            continue
+        if kind == "name" and world:
+            names[world] = label
+            continue
+        if kind == "exit":
+            world = pending = ""
+            continue
+        if kind == "visit":
+            if pending:
+                names[key] = pending
+            world, pending = key, ""
+            worlds[key] += 1
+            activity = stamp, kind, key
+        elif kind in {"joined", "left"} and label not in own_names:
+            if kind == "joined":
+                people.add(key)
+            activity = stamp, kind, label
+        else:
+            continue
+        if len(recent) < 150:
+            heapq.heappush(recent, activity)
+        elif activity > recent[0]:
+            heapq.heapreplace(recent, activity)
+        day = stamp[:10]
+        days.add(day)
+        if include_recaps:
+            if day not in periods_by_day:
+                bins = []
+                for key_period in period_starts(date.fromisoformat(day)).items():
                     if key_period not in periods:
                         periods[key_period] = (Counter(), set(), Counter())
-                    world_counts, players, calendar = periods[key_period]
-                    calendar[day] += 1
-                    if kind == "visit":
-                        world_counts[key] += 1
-                    if kind == "joined":
-                        players.add(key)
-    worlds = Counter(visits)
+                    bins.append(periods[key_period])
+                periods_by_day[day] = bins
+            for world_counts, players, calendar in periods_by_day[day]:
+                calendar[day] += 1
+                if kind == "visit":
+                    world_counts[key] += 1
+                if kind == "joined":
+                    players.add(key)
     recent = [(stamp, kind, names.get(label, label) if kind == "visit" else label)
-              for stamp, kind, label in sorted(recent, reverse=True)[:150]]
-    summary = (len(visits), len(worlds), len(people), len(days),
+              for stamp, kind, label in sorted(recent, reverse=True)]
+    summary = (worlds.total(), len(worlds), len(people), len(days),
                [(names.get(key, key), count) for key, count in worlds.most_common(20)], recent)
     if not include_recaps:
         return summary
@@ -194,6 +237,8 @@ def vrcx_data(path):
     if not path or not path.is_file():
         return {}
     result = {}
+    world_totals = defaultdict(Counter)
+    days = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table, label in (("gamelog_location", "World visits"), ("gamelog_join_leave", "Player events"),
@@ -204,17 +249,23 @@ def vrcx_data(path):
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             if "created_at" not in columns:
                 continue
-            expressions = {
-                "Weekly": "date(created_at, 'localtime', 'weekday 0', '-6 days')",
-                "Monthly": "date(created_at, 'localtime', 'start of month')",
-                "Yearly": "date(created_at, 'localtime', 'start of year')",
-            }
-            for period, start in expressions.items():
-                for day, count in db.execute(f"SELECT {start}, count(*) FROM {table} GROUP BY 1"):
-                    if day:
-                        result.setdefault((period, day), {"counts": {}, "worlds": []})["counts"][label] = count
-                if table == "gamelog_location" and "world_name" in columns:
-                    for day, name, count in db.execute(f"SELECT {start}, world_name, count(*) FROM {table} WHERE trim(world_name) <> '' GROUP BY 1,2 ORDER BY 1,3 DESC"):
-                        if day and len(result[(period, day)]["worlds"]) < 20:
-                            result[(period, day)]["worlds"].append((name, count))
+            name_column = "world_name" if table == "gamelog_location" and "world_name" in columns else "NULL"
+            rows = db.execute(f"SELECT date(created_at, 'localtime'), {name_column}, count(*) "
+                              f"FROM {table} GROUP BY 1,2")
+            for day, name, count in rows:
+                if not day:
+                    continue
+                if day not in days:
+                    try:
+                        day_value = date.fromisoformat(day)
+                        days[day] = list(period_starts(day_value).items()) if 2 <= day_value.year <= 9998 else []
+                    except ValueError:
+                        days[day] = []
+                for key in days[day]:
+                    counts = result.setdefault(key, {"counts": {}, "worlds": []})["counts"]
+                    counts[label] = counts.get(label, 0) + count
+                    if isinstance(name, str) and name.strip():
+                        world_totals[key][name] += count
+    for key, totals in world_totals.items():
+        result[key]["worlds"] = totals.most_common(20)
     return result

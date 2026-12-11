@@ -1,6 +1,5 @@
 import ctypes
 from datetime import date, timedelta
-from io import BytesIO
 import base64
 import hashlib
 import json
@@ -21,8 +20,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap, QPolygonF
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
@@ -30,13 +29,11 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from PIL import Image, ImageDraw
-
-from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
+from collector import DEFAULT_LOGS, DEFAULT_VRCX, LogCollector, live_data, open_store, period_starts, signature, vrcx_data
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from report import activity_bins, save_report
 
-VERSION = (0, 4, 1)
+VERSION = (1, 0, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
@@ -160,12 +157,30 @@ def stage_download(release, tag, name, directory, suffix):
 
 
 def icon_image():
-    image = Image.new("RGBA", (64, 64))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, 63, 63), radius=17, fill="#253454")
-    draw.polygon([(12, 32), (32, 17), (32, 47)], fill="#66e9c2")
-    draw.polygon([(32, 32), (52, 17), (52, 47)], fill="#66e9c2")
+    image = QImage(64, 64, QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#253454"))
+    painter.drawRoundedRect(QRectF(0, 0, 64, 64), 17, 17)
+    painter.setBrush(QColor("#66e9c2"))
+    for x in (12, 32):
+        painter.drawPolygon(QPolygonF([QPointF(x, 32), QPointF(x + 20, 17), QPointF(x + 20, 47)]))
+    painter.end()
     return image
+
+
+def database_signature(path):
+    if path is None:
+        return ()
+    markers = []
+    for file in (path, path.with_name(path.name + "-wal")):
+        try:
+            markers.append(signature(file.stat()))
+        except FileNotFoundError:
+            markers.append(None)
+    return path, *markers
 
 
 def autostart(enabled):
@@ -311,13 +326,15 @@ class ActivityBars(QWidget):
 
 
 class App(QMainWindow):
+    dispatch = Signal(str, object)
+
     def __init__(self, qt_app):
         super().__init__()
         self.qt_app = qt_app
         self.setWindowTitle("VRC Rewind")
         self.resize(1110, 780)
         self.setMinimumSize(820, 600)
-        self.queue = queue.Queue()
+        self.dispatch.connect(self.handle_message, Qt.ConnectionType.QueuedConnection)
         self.changed = threading.Event()
         self.rebuild = threading.Event()
         self.report_requests = queue.Queue()
@@ -330,20 +347,19 @@ class App(QMainWindow):
         self.setup_downloading = False
         self.setup_update = None
         self.period = "Weekly"
+        self.ui_ready = False
+        self.pending_view = {}
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.config = {}
-        self.make_ui()
+        if not self.config or "--background" not in sys.argv:
+            self.ensure_ui()
         self.listener = QLocalServer(self)
         self.listener.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.listener.newConnection.connect(self.reveal_from_shortcut)
         self.listener.listen(APP_CHANNEL)
-        with BytesIO() as stream:
-            icon_image().save(stream, format="PNG")
-            pixmap = QPixmap()
-            pixmap.loadFromData(stream.getvalue())
-        icon = QIcon(pixmap)
+        icon = QIcon(QPixmap.fromImage(icon_image()))
         self.setWindowIcon(icon)
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip("VRC Rewind")
@@ -367,12 +383,10 @@ class App(QMainWindow):
                 logging.exception("Could not refresh Windows startup entry")
         if not self.config or "--background" not in sys.argv:
             self.show()
-        threading.Thread(target=self.worker, daemon=True).start()
-        self.sync = LanSync(DATA / "activity.sqlite3", lambda status: self.queue.put(("lan-status", status)))
+        self.worker_thread = threading.Thread(target=self.worker, name="Rewind activity", daemon=True)
+        self.worker_thread.start()
+        self.sync = LanSync(DATA / "activity.sqlite3", lambda status: self.dispatch.emit("lan-status", status))
         self.sync.configure(self.config.get("lan", {}))
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.pump)
-        self.timer.start(200)
         if "--skip-update" not in sys.argv and "--smoke-test" not in sys.argv:
             QTimer.singleShot(1800, self.periodic_update)
         if "--smoke-test" not in sys.argv and getattr(sys, "frozen", False):
@@ -411,6 +425,17 @@ class App(QMainWindow):
         self.make_settings()
         self.make_lan()
         self.show_page(0)
+
+    def ensure_ui(self):
+        if self.ui_ready:
+            return
+        self.ui_ready = True
+        self.make_ui()
+        if self.setup_update:
+            self.update_label.setText(f"Install {self.setup_update[0]} with Setup")
+        for action, value in self.pending_view.values():
+            self.handle_message(action, value)
+        self.pending_view.clear()
 
     def make_live(self):
         view, content = section("Live activity", "World visits and players seen in your VRChat logs.")
@@ -674,6 +699,7 @@ class App(QMainWindow):
                 QMessageBox.warning(self, "Could not reset pairing", str(error))
 
     def show_page(self, index, reveal=False):
+        self.ensure_ui()
         self.pages.setCurrentIndex(index)
         self.navigation[index].setChecked(True)
         if index == 3:
@@ -741,22 +767,22 @@ class App(QMainWindow):
                     staged.replace(path)
                 finally:
                     staged.unlink(missing_ok=True)
-                self.queue.put(("setup-ready", (path, all_users)))
+                self.dispatch.emit("setup-ready", (path, all_users))
             except (OSError, ValueError):
                 logging.exception("Windows Setup download failed")
-                self.queue.put(("setup-failed", tag))
+                self.dispatch.emit("setup-failed", tag)
         threading.Thread(target=download, daemon=True).start()
 
     def tray_activated(self, reason):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
-            self.show_page(self.pages.currentIndex(), True)
+            self.show_page(self.pages.currentIndex() if self.ui_ready else 0, True)
 
     def reveal_from_shortcut(self):
         connection = self.listener.nextPendingConnection()
         if connection:
             connection.disconnectFromServer()
             connection.deleteLater()
-        self.show_page(self.pages.currentIndex(), True)
+        self.show_page(self.pages.currentIndex() if self.ui_ready else 0, True)
 
     def closeEvent(self, event):
         if self.tray.isVisible():
@@ -771,6 +797,7 @@ class App(QMainWindow):
         self.changed.set()
         self.sync.close()
         self.tray.hide()
+        self.worker_thread.join(timeout=0.35)
         self.qt_app.quit()
 
     def pick_logs(self):
@@ -814,54 +841,85 @@ class App(QMainWindow):
         self.config = config
 
     def worker(self):
-        last_config, archive, archive_at, archive_error = None, {}, 0, ""
-        summary, recaps = (0, 0, 0, 0, [], []), {}
-        published = {}
+        scanner = LogCollector()
+        archive, archive_error, archive_marker = {}, "", None
+        archive_path, archive_check, archive_read = None, 0, 0
+        previous_display, last_event = None, None
+        published, report_retry = {}, None
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
-                summary, recaps = live_data(db, include_recaps=True)
-                last_event = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
                 while not self.stop.is_set():
+                    self.changed.clear()
                     config = self.config
-                    if config:
-                        rebuild = self.rebuild.is_set()
-                        if rebuild:
-                            self.rebuild.clear()
-                        if rebuild or config is not last_config or time.monotonic() >= archive_at:
-                            try:
-                                archive = vrcx_data(Path(config["vrcx"]) if config.get("vrcx") else None)
-                                archive_error = ""
-                            except (OSError, sqlite3.Error):
-                                if config is not last_config:
-                                    archive = {}
-                                archive_error = "VRCX could not be read. Check the database in Settings."
-                            last_config, archive_at = config, time.monotonic() + 60
+                    if not config:
+                        self.changed.wait()
+                        continue
+                    now = time.monotonic()
+                    rebuild = self.rebuild.is_set()
+                    if rebuild:
+                        self.rebuild.clear()
+                    path = Path(config["vrcx"]) if config.get("vrcx") else None
+                    archive_changed = False
+                    if rebuild or path != archive_path or now >= archive_check:
                         try:
-                            count = collect(db, Path(config["logs"]))
-                            newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
-                            if rebuild or newest != last_event:
-                                summary, recaps = live_data(db, include_recaps=True)
-                                last_event = newest
+                            marker = database_signature(path)
+                            if marker != archive_marker or rebuild or now - archive_read >= 1800:
+                                fresh = vrcx_data(path)
+                                archive_changed = fresh != archive
+                                if archive_changed:
+                                    archive = fresh
+                                archive_marker, archive_read = marker, now
+                            archive_error = ""
+                        except (OSError, sqlite3.Error):
+                            if path != archive_path and archive:
+                                archive, archive_changed = {}, True
+                            archive_marker = None
+                            archive_error = "VRCX could not be read. Check the database in Settings."
+                        archive_path, archive_check = path, now + 30
+                    delay = 12
+                    try:
+                        before = db.total_changes
+                        count = scanner.collect(db, Path(config["logs"]))
+                        if db.total_changes != before:
+                            delay = 4
+                        newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
+                        live_changed = newest != last_event
+                        if live_changed:
+                            summary, recaps = live_data(db, include_recaps=True)
+                            last_event = newest
+                            delay = 4
+                        if live_changed or archive_changed or (report_retry is not None and now >= report_retry):
+                            report_retry = None
                             for key in recaps.keys() | archive.keys():
                                 data = recaps.get(key), archive.get(key)
                                 if published.get(key) != data:
-                                    save_report(REPORTS, *key, *data)
-                                    published[key] = data
-                            while not self.report_requests.empty():
-                                key = self.report_requests.get_nowait()
-                                try:
-                                    path = save_report(REPORTS, *key, recaps.get(key), archive.get(key))
-                                    self.queue.put(("report", (key, path)))
-                                except OSError as error:
-                                    self.queue.put(("notice", f"Could not write the HTML report. {error}"))
-                            status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                            self.queue.put(("data", (summary, recaps, archive, status, archive_error)))
-                        except (OSError, sqlite3.Error) as error:
-                            self.queue.put(("status", f"Could not read live activity. Retrying. {error}"))
-                    self.changed.wait(4)
-                    self.changed.clear()
+                                    try:
+                                        save_report(REPORTS, *key, *data)
+                                        published[key] = data
+                                    except OSError:
+                                        report_retry = now + 60
+                                        logging.warning("Could not refresh local HTML reports.")
+                                        break
+                        while not self.report_requests.empty():
+                            key = self.report_requests.get_nowait()
+                            try:
+                                path = save_report(REPORTS, *key, recaps.get(key), archive.get(key))
+                                self.dispatch.emit("report", (key, path))
+                            except OSError as error:
+                                self.dispatch.emit("notice", f"Could not write the HTML report. {error}")
+                        status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
+                        display = (status, archive_error, date.today())
+                        if live_changed or archive_changed or display != previous_display:
+                            self.dispatch.emit("data", (summary, recaps, archive, status, archive_error))
+                        previous_display = display
+                    except (OSError, sqlite3.Error) as error:
+                        status = f"Could not read live activity. Retrying. {error}"
+                        if status != previous_display:
+                            self.dispatch.emit("status", status)
+                        previous_display = status
+                    self.changed.wait(delay)
         except sqlite3.Error as error:
-            self.queue.put(("status", f"Could not open local activity storage. {error}"))
+            self.dispatch.emit("status", f"Could not open local activity storage. {error}")
 
     @staticmethod
     def fill(table, rows):
@@ -902,8 +960,10 @@ class App(QMainWindow):
         if not self.config:
             self.show_page(2)
             return
-        self.report_requests.put((self.period, self.recap_date.currentData()))
-        self.rebuild.set()
+        key = self.period, self.recap_date.currentData()
+        self.report_requests.put(key)
+        if key not in self.recaps and key not in self.history:
+            self.rebuild.set()
         self.changed.set()
 
     def render_archive(self, *_):
@@ -931,64 +991,67 @@ class App(QMainWindow):
             self.fill(self.archive_worlds, history["worlds"])
             self.archive_worlds.setVisible(bool(history["worlds"]))
 
-    def pump(self):
-        while not self.queue.empty():
-            action, value = self.queue.get_nowait()
-            if action == "quit":
-                self.quit()
-                return
-            if action == "data":
-                live, recaps, history, status, archive_error = value
-                self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
-                for field, number in zip(self.live_stats, live[:4]):
-                    field.setText(f"{number:,}")
-                self.fill(self.worlds, live[4])
-                labels = {"visit": "World visit", "joined": "Player joined", "left": "Player left"}
-                self.fill(self.activity, [(stamp.replace("T", " "), labels[kind], title)
-                                          for stamp, kind, title in live[5]])
-                today = date.today()
-                if recaps is not self.recaps or history != self.history or today != getattr(self, "today", None):
-                    self.recaps, self.history, self.today = recaps, history, today
-                    self.refresh_dates()
-            elif action == "status":
-                self.status.setText(value)
-            elif action == "lan-status":
-                self.lan_status.setText(value)
-            elif action == "update":
-                self.tray.setToolTip(f"VRC Rewind — {value} available")
-                self.update_label.setText(f"Download {value} on GitHub")
-            elif action == "machine-update":
-                tag, manifest, manual = value
-                already_available = self.setup_update and self.setup_update[0] == tag
-                self.setup_update = tag, manifest
+    def handle_message(self, action, value):
+        if not self.ui_ready and action in {"data", "status", "lan-status", "update"}:
+            self.pending_view.pop(action, None)
+            self.pending_view[action] = action, value
+            return
+        if action == "quit":
+            self.quit()
+            return
+        if action == "data":
+            live, recaps, history, status, archive_error = value
+            self.status.setText(status + (f"   ·   {archive_error}" if archive_error else ""))
+            for field, number in zip(self.live_stats, live[:4]):
+                field.setText(f"{number:,}")
+            self.fill(self.worlds, live[4])
+            labels = {"visit": "World visit", "joined": "Player joined", "left": "Player left"}
+            self.fill(self.activity, [(stamp.replace("T", " "), labels[kind], title)
+                                      for stamp, kind, title in live[5]])
+            today = date.today()
+            if recaps is not self.recaps or history != self.history or today != getattr(self, "today", None):
+                self.recaps, self.history, self.today = recaps, history, today
+                self.refresh_dates()
+        elif action == "status":
+            self.status.setText(value)
+        elif action == "lan-status":
+            self.lan_status.setText(value)
+        elif action == "update":
+            self.tray.setToolTip(f"VRC Rewind — {value} available")
+            self.update_label.setText(f"Download {value} on GitHub")
+        elif action == "machine-update":
+            tag, manifest, manual = value
+            already_available = self.setup_update and self.setup_update[0] == tag
+            self.setup_update = tag, manifest
+            if self.ui_ready:
                 self.update_label.setText(f"Install {tag} with Setup")
-                if manual:
-                    self.open_update()
-                elif not already_available:
-                    self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} for all users.")
-            elif action == "notice":
-                QMessageBox.information(self, "VRC Rewind", value)
-            elif action == "update-failed":
-                response = QMessageBox.question(self, "VRC Rewind update", f"{value}\n\nOpen GitHub Releases?")
-                if response == QMessageBox.StandardButton.Yes:
-                    webbrowser.open(RELEASES)
-            elif action == "report":
-                key, path = value
-                self.generated.add(key)
-                self.render_archive()
-                webbrowser.open(path.resolve().as_uri())
-            elif action == "setup-ready":
-                self.launch_setup(*value)
-            elif action == "setup-failed":
-                self.setup_downloading = False
-                response = QMessageBox.question(self, "Windows Setup",
-                    "Setup could not be downloaded or verified. Open the GitHub release page?")
-                if response == QMessageBox.StandardButton.Yes:
-                    webbrowser.open(f"{RELEASES}/tag/{value}")
-            elif action == "install":
-                self.install(*value)
-            elif action == "update-done":
-                self.checking = False
+            if manual:
+                self.open_update()
+            elif not already_available:
+                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} for all users.")
+        elif action == "notice":
+            QMessageBox.information(self, "VRC Rewind", value)
+        elif action == "update-failed":
+            response = QMessageBox.question(self, "VRC Rewind update", f"{value}\n\nOpen GitHub Releases?")
+            if response == QMessageBox.StandardButton.Yes:
+                webbrowser.open(RELEASES)
+        elif action == "report":
+            key, path = value
+            self.generated.add(key)
+            self.render_archive()
+            webbrowser.open(path.resolve().as_uri())
+        elif action == "setup-ready":
+            self.launch_setup(*value)
+        elif action == "setup-failed":
+            self.setup_downloading = False
+            response = QMessageBox.question(self, "Windows Setup",
+                "Setup could not be downloaded or verified. Open the GitHub release page?")
+            if response == QMessageBox.StandardButton.Yes:
+                webbrowser.open(f"{RELEASES}/tag/{value}")
+        elif action == "install":
+            self.install(*value)
+        elif action == "update-done":
+            self.checking = False
 
 
     def periodic_update(self):
@@ -1009,24 +1072,24 @@ class App(QMainWindow):
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
                     if getattr(sys, "frozen", False) and machine_install():
-                        self.queue.put(("machine-update", (tag, release, manual)))
+                        self.dispatch.emit("machine-update", (tag, release, manual))
                     elif getattr(sys, "frozen", False):
                         staged = stage_download(release, tag, "VRCRewind.exe", Path(sys.executable).parent, ".update")
-                        self.queue.put(("install", (tag, staged, manual)))
+                        self.dispatch.emit("install", (tag, staged, manual))
                     else:
-                        self.queue.put(("update", tag))
+                        self.dispatch.emit("update", tag)
                 elif manual:
-                    self.queue.put(("notice", "You’re running the latest published version."))
+                    self.dispatch.emit("notice", "You’re running the latest published version.")
             except HTTPError as error:
                 logging.warning("GitHub update request returned HTTP %s", error.code)
                 if manual:
-                    self.queue.put(("update-failed", f"GitHub returned HTTP {error.code} during the update check."))
+                    self.dispatch.emit("update-failed", f"GitHub returned HTTP {error.code} during the update check.")
             except (OSError, ValueError):
                 logging.exception("GitHub update failed")
                 if manual:
-                    self.queue.put(("update-failed", "Rewind could not download or verify the update."))
+                    self.dispatch.emit("update-failed", "Rewind could not download or verify the update.")
             finally:
-                self.queue.put(("update-done", None))
+                self.dispatch.emit("update-done", None)
         threading.Thread(target=check, daemon=True).start()
 
     def launch_setup(self, path, all_users=False):
@@ -1060,9 +1123,9 @@ class App(QMainWindow):
         except OSError:
             staged.unlink(missing_ok=True)
             logging.exception("Could not start update installer")
-            self.queue.put(("notice", f"Could not install {tag}. You can download it from GitHub Releases."))
+            self.dispatch.emit("notice", f"Could not install {tag}. You can download it from GitHub Releases.")
             return
-        self.queue.put(("quit", None))
+        self.dispatch.emit("quit", None)
 
 if __name__ == "__main__":
     DATA.mkdir(parents=True, exist_ok=True)

@@ -139,7 +139,7 @@ class LanHost(HTTPServer):
         self.database = database
         self.exchanges = 0
         super().__init__((address, port), LanHandler)
-        self.timeout = 0.35
+        self.timeout = 1.0
 
     def get_request(self):
         connection, address = super().get_request()
@@ -213,11 +213,12 @@ def exchange(db, address, secret, port=PORT):
     # Reset the upload cursor if the host started a new activity database.
     if known and identity != known:
         upload_cursor = 0
-    with db:
-        for record in incoming:
-            merge_event(db, record)
-        db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
-                   (state_key, json.dumps([identity, upload_cursor, after])))
+    if incoming or (identity, upload_cursor, after) != (known, sent, received):
+        with db:
+            for record in incoming:
+                merge_event(db, record)
+            db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
+                       (state_key, json.dumps([identity, upload_cursor, after])))
     return len(incoming) == PAGE or len(events) == PAGE or (bool(known) and identity != known)
 
 
@@ -257,12 +258,14 @@ def sync_file(db, value):
         initial = stream.tell()
         end = stream.seek(0, os.SEEK_END)
         row = db.execute("SELECT value FROM sync_state WHERE name=?", (state_key,)).fetchone()
-        position = int(row[0]) if row else initial
+        stored = json.loads(row[0]) if row else initial
+        position, upload_cursor = stored if isinstance(stored, list) else (stored, 0)
+        original = position, upload_cursor
         with db:
             if not initial <= position <= end:
                 # A shorter replacement needs a fresh pass before exporting again.
                 db.execute("DELETE FROM file_seen WHERE journal=?", (journal,))
-                position = initial
+                position, upload_cursor = initial, 0
             stream.seek(position)
             for _ in range(PAGE):
                 line = stream.readline(MAX_LINE + 1)
@@ -280,25 +283,31 @@ def sync_file(db, value):
                 identity = merge_event(db, record)
                 db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
                 position = stream.tell()
-            if not row or int(row[0]) != position:
-                db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)", (state_key, str(position)))
             # Import the existing file first, so copied activity is not appended again.
             if position < end:
+                db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
+                           (state_key, json.dumps([position, upload_cursor])))
                 return True
-            outgoing = db.execute("""
-                SELECT identity,stream,offset,stamp,kind,key,label FROM shared_events AS events
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM file_seen WHERE journal=? AND identity=events.identity
-                )
-                ORDER BY seq LIMIT ?
-                """, (journal, PAGE)).fetchall()
-            if outgoing:
-                for identity, *record in outgoing:
+            rows = db.execute("""
+                SELECT seq, file_seen.identity IS NOT NULL, events.identity,stream,offset,stamp,kind,key,label
+                FROM shared_events AS events
+                LEFT JOIN file_seen ON file_seen.journal=? AND file_seen.identity=events.identity
+                WHERE seq>? ORDER BY seq LIMIT ?
+                """, (journal, upload_cursor, PAGE)).fetchall()
+            appended = False
+            for upload_cursor, seen, identity, *record in rows:
+                if not seen:
                     stream.write(file_line(record))
                     db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
+                    appended = True
+            if appended:
                 stream.flush()
                 os.fsync(stream.fileno())
-            return len(outgoing) == PAGE
+                position = stream.tell()
+            if not row or (position, upload_cursor) != original:
+                db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
+                           (state_key, json.dumps([position, upload_cursor])))
+            return len(rows) == PAGE
 
 
 class LanSync:
@@ -323,21 +332,28 @@ class LanSync:
             self.changed.clear()
             configuration = self.configuration
             mode = configuration.get("mode")
+            interval = 8
             try:
                 if mode == "host":
                     self.host(configuration)
                 elif mode == "join":
                     address, secret = read_code(configuration["code"])
                     with closing(sqlite3.connect(self.database, timeout=4)) as db:
+                        before = db.total_changes
                         for _ in range(8):
                             if self.stop.is_set() or self.changed.is_set() or not exchange(db, address, secret):
                                 break
+                        if db.total_changes == before:
+                            interval = 18
                     self.publish(f"Synced with {address}")
                 elif mode == "file":
                     with closing(sqlite3.connect(self.database, timeout=4)) as db:
+                        before = db.total_changes
                         for _ in range(8):
                             if self.stop.is_set() or self.changed.is_set() or not sync_file(db, configuration["file"]):
                                 break
+                        if db.total_changes == before:
+                            interval = 18
                     self.publish("Shared file synced")
                 else:
                     self.publish("LAN sync is off")
@@ -347,7 +363,7 @@ class LanSync:
                 message = {"host": "Could not start sharing", "file": "Could not sync the shared file"}.get(
                     mode, "Could not sync with the host")
                 self.publish(f"{message}. {error}")
-            self.changed.wait(8)
+            self.changed.wait(interval if mode in {"host", "join", "file"} else None)
 
     def host(self, configuration):
         address = configuration["address"]
