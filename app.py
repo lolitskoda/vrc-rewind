@@ -36,7 +36,7 @@ from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, rea
 from report import activity_bins, save_report
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 0, 6)
+VERSION = (1, 0, 7)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -358,6 +358,8 @@ class App(QMainWindow):
         self.setup_update = None
         self.period = "Weekly"
         self.rewind_selections = {}
+        self.rewind_source = None
+        self.rewind_sources = {}
         self.ui_ready = False
         self.pending_view = {}
         try:
@@ -527,20 +529,25 @@ class App(QMainWindow):
         world_panel = panel(recap_layout, "Worlds from VRChat logs")
         self.recap_worlds = make_table(("World", "Visits"), 175)
         world_panel.addWidget(self.recap_worlds)
-        content.addWidget(self.recap_live)
         self.recap_vrcx = QWidget()
         vh = QVBoxLayout(self.recap_vrcx)
         vh.setContentsMargins(0, 0, 0, 0)
         history_panel = panel(vh, "Companion history")
         self.archive_source = QComboBox()
         self.archive_source.currentIndexChanged.connect(self.render_history_source)
-        history_panel.addWidget(self.archive_source, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.archive_source.activated.connect(self.select_history_source)
+        history_controls = QHBoxLayout()
+        history_controls.addWidget(self.archive_source)
+        history_controls.addWidget(button("Refresh history", self.refresh_history))
+        history_controls.addStretch()
+        history_panel.addLayout(history_controls)
         self.coverage = label("", "muted")
         self.coverage.setWordWrap(True)
         history_panel.addWidget(self.coverage)
         self.archive_worlds = make_table(("World", "Visits"), 175)
         history_panel.addWidget(self.archive_worlds)
         content.addWidget(self.recap_vrcx)
+        content.addWidget(self.recap_live)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
         self.refresh_dates()
@@ -1009,8 +1016,26 @@ class App(QMainWindow):
     def remember_rewind_date(self, *_):
         self.rewind_selections[self.period] = self.recap_date.currentData()
 
+    def refresh_history(self):
+        self.rebuild.set()
+        self.changed.set()
+
+    def select_history_source(self, *_):
+        self.rewind_source = self.archive_source.currentData()
+        dates = self.rewind_sources.get(self.rewind_source, ())
+        if dates and self.recap_date.currentData() not in dates:
+            self.rewind_selections[self.period] = max(dates)
+            self.refresh_dates()
+        else:
+            self.render_history_source()
+
     def refresh_dates(self):
         current = period_starts(date.today())[self.period]
+        self.rewind_sources = {}
+        for (period, stamp), sources in self.history.items():
+            if period == self.period:
+                for source in sources:
+                    self.rewind_sources.setdefault(source, set()).add(stamp)
         recorded = {stamp for period, stamp in self.recaps.keys() | self.history.keys() if period == self.period}
         available = recorded | {stamp for period, stamp in self.scheduled | self.generated
                                 if period == self.period} | {current}
@@ -1028,7 +1053,10 @@ class App(QMainWindow):
                 formatted = str(start.year)
             self.recap_date.addItem(formatted + ("  ·  Current" if stamp == current else ""), stamp)
         if selection not in available:
-            selection = max(recorded, default=current)
+            companion_dates = self.rewind_sources.get(self.rewind_source)
+            if not companion_dates and self.rewind_sources:
+                companion_dates = set().union(*self.rewind_sources.values())
+            selection = max(companion_dates or recorded, default=current)
         self.recap_date.setCurrentIndex(self.recap_date.findData(selection))
         self.recap_date.blockSignals(False)
         self.render_archive()
@@ -1052,7 +1080,7 @@ class App(QMainWindow):
         self.empty.setVisible(not recap and not history and not generated)
         self.open_report.setVisible(bool(recap or history or generated))
         self.recap_live.setVisible(bool(recap or (generated and not history)))
-        self.recap_vrcx.setVisible(bool(history))
+        self.recap_vrcx.setVisible(bool(self.rewind_sources))
         if not stamp:
             return
         if recap or generated:
@@ -1063,13 +1091,16 @@ class App(QMainWindow):
             bins = activity_bins(self.period, date.fromisoformat(stamp), values[5])
             self.bars.set_values([count for _, count in bins])
             self.bars.setToolTip("Events by week" if self.period == "Yearly" else "Events by day")
-        if history:
-            selected = self.archive_source.currentData()
+        if self.rewind_sources:
+            selected = self.rewind_source
+            if selected not in self.rewind_sources:
+                selected = next(iter(history or self.rewind_sources))
             self.archive_source.blockSignals(True)
             self.archive_source.clear()
-            for source in history:
-                self.archive_source.addItem(HISTORY_SOURCES[source].name, source)
-            self.archive_source.setCurrentIndex(max(0, self.archive_source.findData(selected)))
+            for source, metadata in HISTORY_SOURCES.items():
+                if source in self.rewind_sources:
+                    self.archive_source.addItem(metadata.name, source)
+            self.archive_source.setCurrentIndex(self.archive_source.findData(selected))
             self.archive_source.blockSignals(False)
             self.render_history_source()
 
@@ -1080,6 +1111,9 @@ class App(QMainWindow):
             self.coverage.setText("   ·   ".join(f"{value:,} {name.lower()}" for name, value in source["counts"].items()))
             self.fill(self.archive_worlds, source["worlds"])
             self.archive_worlds.setVisible(bool(source["worlds"]))
+        else:
+            self.coverage.setText("No activity from this source in the selected period. Choose another date or source.")
+            self.archive_worlds.hide()
 
     def handle_message(self, action, value):
         if not self.ui_ready and action in {"data", "status", "lan-status", "update"}:

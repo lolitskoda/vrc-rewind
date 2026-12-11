@@ -25,6 +25,8 @@ Automatic reports use each PC’s local clock.
 
 December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. You can also generate or open a report on demand in the **Rewinds** tab. The HTML files work offline and are saved under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
+Weekly, Monthly, and Yearly show the same **Companion history** panel. Choose a source to see its counts and top worlds. If that source has no activity for the selected date, switching to it jumps to its latest recorded period. **Refresh history** rereads the configured databases locally. HTML reports include each source with activity in the selected period.
+
 ## Supported companion databases
 
 Rewind opens companion databases read-only. The Rewinds tab and HTML reports show each companion’s summary separately from VRChat log activity, so overlapping records stay distinguishable. Available metrics depend on the data each companion retained.

@@ -94,9 +94,16 @@ class DashboardTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as db, db:
                 db.execute("CREATE TABLE gamelog_location(created_at TEXT, world_name TEXT)")
                 db.execute("INSERT INTO gamelog_location VALUES (?, 'VRCX Test World')", (f"{day}T18:00:00Z",))
+            other_day = day.replace(month=10)
+            other_database = root / "VRCX-0.sqlite3"
+            with closing(sqlite3.connect(other_database)) as db, db:
+                db.execute("CREATE TABLE gamelog_location(created_at TEXT, world_name TEXT)")
+                db.execute("INSERT INTO gamelog_location VALUES (?, 'VRCX-0 Test World')",
+                           (f"{other_day}T18:00:00Z",))
             original = database.read_bytes()
             settings = root / "settings.json"
             settings.write_text(json.dumps({"logs": str(root / "missing-logs"), "vrcx": str(root),
+                                            "history_sources": {"vrcx0": str(other_database)},
                                             "updates": False, "startup": False}), encoding="utf-8")
             reports = root / "rewinds"
             with (
@@ -120,6 +127,17 @@ class DashboardTests(unittest.TestCase):
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
                         app.save_report(reports, period, stamp, None, None)
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
+                    for period, stamp in app.period_starts(other_day).items():
+                        window.select_period(period)
+                        window.archive_source.setCurrentIndex(window.archive_source.findData("vrcx0"))
+                        window.select_history_source()
+                        self.assertEqual(window.recap_date.currentData(), stamp)
+                        self.assertIn("1 world visits", window.coverage.text())
+                        report = reports / f"{period.lower()}-{stamp}.html"
+                        content = report.read_text(encoding="utf-8")
+                        self.assertIn("VRCX-0 Test World", content)
+                        if period == "Yearly":
+                            self.assertIn("VRCX Test World", content)
                     self.assertEqual(database.read_bytes(), original)
                 finally:
                     window.quit()
