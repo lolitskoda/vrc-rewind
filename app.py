@@ -35,7 +35,7 @@ from PIL import Image, ImageDraw
 from collector import DEFAULT_LOGS, DEFAULT_VRCX, collect, live_data, open_store, period_starts, vrcx_data
 from report import activity_bins, save_report
 
-VERSION = (0, 3, 1)
+VERSION = (0, 3, 2)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
@@ -93,11 +93,24 @@ def installed_executable():
         return None
 
 
-def github_release(reference):
-    request = Request(f"https://api.github.com/repos/{REPO}/releases/{reference}",
-                      headers={"Accept": "application/vnd.github+json", "User-Agent": "VRC-Rewind"})
+def release_manifest(tag=None):
+    prefix = f"{RELEASES}/download/{tag}" if tag else f"{RELEASES}/latest/download"
+    request = Request(f"{prefix}/rewind-update.json", headers={"User-Agent": "VRC-Rewind"})
     with urlopen(request, timeout=10) as response:
-        return json.load(response)
+        raw = response.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("The release manifest exceeded its size limit.")
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict):
+        raise ValueError("The release manifest must contain an object.")
+    published_tag = manifest.get("tag_name", "")
+    if (not isinstance(published_tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", published_tag)
+            or (tag and published_tag != tag)):
+        raise ValueError("The release manifest has an unexpected version.")
+    assets = manifest.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
+        raise ValueError("The release manifest has an invalid download list.")
+    return manifest
 
 
 def stage_download(release, tag, name, directory, suffix):
@@ -106,7 +119,8 @@ def stage_download(release, tag, name, directory, suffix):
                   if entry.get("browser_download_url") == url and entry.get("name") == name), {})
     digest = asset.get("digest") or ""
     size = asset.get("size") or 0
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or not 0 < size <= 128 * 1024 * 1024:
+    if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            or type(size) is not int or not 0 < size <= 128 * 1024 * 1024):
         raise ValueError("GitHub has not provided a verifiable Windows executable.")
     staged = None
     try:
@@ -544,7 +558,7 @@ class App(QMainWindow):
 
         def download():
             try:
-                release = github_release(f"tags/{VERSION_TAG}")
+                release = release_manifest(VERSION_TAG)
                 directory = DATA / "setup"
                 directory.mkdir(parents=True, exist_ok=True)
                 staged = stage_download(release, VERSION_TAG, "VRCRewind-Setup.exe", directory, ".exe")
@@ -766,6 +780,10 @@ class App(QMainWindow):
                 self.update_label.setText(f"Download {value} on GitHub")
             elif action == "notice":
                 QMessageBox.information(self, "VRC Rewind", value)
+            elif action == "update-failed":
+                response = QMessageBox.question(self, "VRC Rewind update", f"{value}\n\nOpen GitHub Releases?")
+                if response == QMessageBox.StandardButton.Yes:
+                    webbrowser.open(RELEASES)
             elif action == "report":
                 key, path = value
                 self.generated.add(key)
@@ -797,7 +815,7 @@ class App(QMainWindow):
 
         def check():
             try:
-                release = github_release("latest")
+                release = release_manifest()
                 tag = release.get("tag_name", "")
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
@@ -810,12 +828,13 @@ class App(QMainWindow):
                 elif manual:
                     self.queue.put(("notice", "You’re running the latest published version."))
             except HTTPError as error:
+                logging.warning("GitHub update request returned HTTP %s", error.code)
                 if manual:
-                    self.queue.put(("notice", "No release is published yet." if error.code == 404 else "GitHub could not be reached."))
+                    self.queue.put(("update-failed", f"GitHub returned HTTP {error.code} during the update check."))
             except (OSError, ValueError):
                 logging.exception("GitHub update failed")
                 if manual:
-                    self.queue.put(("notice", "Could not verify or install the update. You can download it from GitHub Releases."))
+                    self.queue.put(("update-failed", "Rewind could not download or verify the update."))
             finally:
                 self.queue.put(("update-done", None))
         threading.Thread(target=check, daemon=True).start()

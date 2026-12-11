@@ -50,4 +50,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
-        run: gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe dist/VRCRewind.exe --target "$env:GITHUB_SHA" --generate-notes
+        run: |
+          $assets = foreach ($name in 'VRCRewind.exe', 'VRCRewind-Setup.exe') {
+            $file = Get-Item "dist/$name"
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            @{
+              name = $name
+              size = $file.Length
+              digest = "sha256:$hash"
+              browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/$name"
+            }
+          }
+          @{tag_name = $env:RELEASE_TAG; assets = @($assets)} |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 dist/rewind-update.json
+          gh release create "$env:RELEASE_TAG" dist/VRCRewind-Setup.exe dist/VRCRewind.exe dist/rewind-update.json --target "$env:GITHUB_SHA" --generate-notes

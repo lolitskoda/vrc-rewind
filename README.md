@@ -11,7 +11,7 @@ Live collection starts with the logs still on disk and remembers its position as
 
 Live activity and VRCX summaries are displayed separately so overlapping data stays distinguishable. The reports show activity totals, top worlds by visits, and game-log counts where the VRCX database has them.
 
-All VRChat and VRCX data stays on your computer. Activity and settings are stored under `%LOCALAPPDATA%\VRCRewind`, and the app opens the VRCX database read-only. The app only goes online to check this repository’s GitHub Releases and download updates. With automatic updates enabled, it checks at launch and every six hours, verifies the download against GitHub’s SHA-256 checksum, and restarts into the new version. You can turn this off in Settings.
+All VRChat and VRCX data stays on your computer. Activity and settings are stored under `%LOCALAPPDATA%\VRCRewind`, and the app opens the VRCX database read-only. The app only goes online to check this repository’s GitHub Releases and download updates. With automatic updates enabled, it reads the release manifest at launch and every six hours, verifies the download against the published SHA-256 checksum, and restarts into the new version. You can turn this off in Settings.
 
 If you upgraded from a portable build, Rewind offers Windows Setup when no per-user installation is registered. Setup opens with your existing activity, reports, and settings. Choose **Keep portable** to dismiss future prompts, or use **Windows Setup** in Settings to install later.
 
