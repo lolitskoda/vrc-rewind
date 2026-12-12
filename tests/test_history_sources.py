@@ -104,6 +104,32 @@ class HistorySourcesTests(unittest.TestCase):
             automatic = combined_history(db, [])[key]["combined"]
             self.assertEqual(automatic["people"], [("Friend", 1)])
 
+    def test_video_titles_use_media_metadata_and_login_uuid_identifies_former_name(self):
+        path = self.create("VRCX.sqlite3", """
+            CREATE TABLE gamelog_video_play(created_at, video_id, video_name, display_name);
+            INSERT INTO gamelog_video_play VALUES ('2026-11-12T18:00:00Z', 'fixture', 'Actual title', 'Former Name');
+            INSERT INTO gamelog_video_play VALUES ('2026-11-12T18:01:00Z', 'untitled', '', 'Another player');
+            CREATE TABLE gamelog_join_leave(created_at, type, display_name, user_id);
+            INSERT INTO gamelog_join_leave VALUES ('2026-11-12T18:02:00Z', 'OnPlayerJoined', 'Former Name', 'usr_abc');
+            INSERT INTO gamelog_join_leave VALUES ('2026-11-12T18:03:00Z', 'OnPlayerJoined', 'Friend', 'usr_friend');
+        """)
+        log = self.root / "output_log_local.txt"
+        log.write_text("2026.11.12 17:00:00 Log - [Behaviour] User Authenticated: New Name (usr_abc)\n")
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            import_history(db, {"vrcx": path}, 1)
+            LogCollector().collect(db, self.root)
+            stamp = db.execute("SELECT stamp FROM rewind_events WHERE identity='fixture'").fetchone()[0]
+            with db:
+                db.execute("INSERT INTO rewind_events VALUES (?,?,?,?,?,?,?)",
+                           ("vrcx", stamp, "Video events", "fixture", "Former Name", "", 1))
+                db.execute("INSERT INTO rewind_events VALUES (?,?,?,?,?,?,?)",
+                           ("vrcx", stamp, "avatar-switch", "", "Fox", "Former Name", 1))
+            summary = combined_history(db, [])[("Monthly", "2026-11-01")]["combined"]
+            self.assertEqual(summary["counts"]["Video events"], 2)
+            self.assertEqual(summary["videos"], [("Actual title", 1)])
+            self.assertEqual(summary["people"], [("Friend", 1)])
+            self.assertEqual(summary["own_avatars"], [("Fox", 1)])
+
     def test_avatar_history_resolves_cached_names_and_keeps_lifetime_separate_from_wear(self):
         vrcx = self.create("VRCX.sqlite3", """
             CREATE TABLE cache_avatar(id TEXT, name TEXT);

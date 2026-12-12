@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
-from cloud_backup import STORAGE_ESTIMATE, backup_target, detected_folders, save_backup
+from cloud_backup import STORAGE_ESTIMATE, backup_files, backup_target, detected_folders, import_cloud_backups, save_backup
 from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
 from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
@@ -39,7 +39,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 1, 1)
+VERSION = (1, 2, 2, 2)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -649,9 +649,12 @@ class App(QMainWindow):
         self.cloud_status = label("", "muted")
         self.cloud_status.setWordWrap(True)
         cloud.addWidget(self.cloud_status)
+        self.cloud_sync_status = label("", "muted")
+        self.cloud_sync_status.setWordWrap(True)
+        cloud.addWidget(self.cloud_sync_status)
         cloud_actions = QHBoxLayout()
         cloud_actions.addWidget(button("Choose backup folder…", self.choose_cloud_folder))
-        self.backup_button = button("Back up now", self.request_cloud_backup)
+        self.backup_button = button("Sync and back up now", self.request_cloud_backup)
         cloud_actions.addWidget(self.backup_button)
         self.disable_backup_button = button("Turn off backup", lambda: self.set_cloud_folder(None))
         cloud_actions.addWidget(self.disable_backup_button)
@@ -922,14 +925,20 @@ class App(QMainWindow):
             return
         self.cloud_prompted = True
         folders = detected_folders()
+        existing = len(backup_files(folders[0][1])) if folders else 0
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Cloud database backup")
         dialog.setText("Would you like to back up your Rewind database to cloud storage?")
         dialog.setInformativeText(
-            "Rewind keeps its working database on this PC and saves a daily copy to the folder you choose. "
-            "The backup contains your recorded activity. " + STORAGE_ESTIMATE
+            ("Rewind found existing database backups in your cloud folder. "
+             if existing else "Rewind can keep a separate cloud backup for each PC. ")
+            + "It reads the backups in the chosen folder and combines their history with this PC's rewind. "
+            + STORAGE_ESTIMATE
         )
-        detected = dialog.addButton(f"Back up to {folders[0][0]}", QMessageBox.ButtonRole.AcceptRole) if folders else None
+        detected = None
+        if folders:
+            verb = "Use backups in" if existing else "Back up to"
+            detected = dialog.addButton(f"{verb} {folders[0][0]}", QMessageBox.ButtonRole.AcceptRole)
         browse = dialog.addButton("Choose a folder…", QMessageBox.ButtonRole.ActionRole)
         local = dialog.addButton("Keep local only", QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(local)
@@ -965,15 +974,16 @@ class App(QMainWindow):
             self.request_cloud_backup()
         else:
             self.cloud_status.clear()
+            self.cloud_sync_status.clear()
 
     def show_cloud_destination(self):
         folder = self.cloud_folder
-        self.cloud_destination.setText(f"Daily backup folder · {folder}" if folder else "Cloud backup is off.")
+        self.cloud_destination.setText(f"Backup and history sync folder · {folder}" if folder else "Cloud backup is off.")
         self.backup_button.setEnabled(bool(folder))
         self.disable_backup_button.setEnabled(bool(folder))
 
     def request_cloud_backup(self):
-        self.cloud_status.setText("Backup queued…")
+        self.cloud_status.setText("Cloud sync and backup queued…")
         self.backup_requested.set()
         self.changed.set()
 
@@ -1111,14 +1121,17 @@ class App(QMainWindow):
         archive_dirty, next_archive_refresh = True, 0
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         backup_check = 0
+        cloud_status = ""
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
                 while not self.stop.is_set():
                     self.changed.clear()
                     config = self.config
                     if not config:
-                        self.changed.wait()
-                        continue
+                        if not self.cloud_folder:
+                            self.changed.wait()
+                            continue
+                        config = {"logs": str(DEFAULT_LOGS)}
                     now = time.monotonic()
                     today = date.today()
                     rebuild = self.rebuild.is_set()
@@ -1128,6 +1141,21 @@ class App(QMainWindow):
                         return
                     delay = 12
                     try:
+                        folder = self.cloud_folder
+                        requested_backup = self.backup_requested.is_set()
+                        check_cloud = bool(folder and (requested_backup or rebuild or now >= backup_check))
+                        if check_cloud:
+                            self.backup_requested.clear()
+                            backup_check = now + 60
+                            imported_files, unreadable = import_cloud_backups(
+                                db, folder, cancelled=lambda: self.stop.is_set() or self.cloud_folder != folder
+                            )
+                            if imported_files or unreadable or requested_backup:
+                                cloud_status = (f"Read rewind history from {imported_files} other PC backup(s)."
+                                                if imported_files else "Cloud folder checked for PC backups.")
+                                if unreadable:
+                                    cloud_status += f" {unreadable} backup(s) could not be read. Rewind will retry."
+                                self.dispatch.emit("cloud-sync-status", (folder, cloud_status))
                         paths = archive_paths
                         if rebuild or config is not last_config or now >= archive_check:
                             paths = history_paths(config, self.history_defaults)
@@ -1144,11 +1172,12 @@ class App(QMainWindow):
                                 import_status = "Companion history sync complete."
                             archive_paths, archive_check = paths, now + 3600
                         count = scanner.collect(db, Path(config["logs"]))
-                        newest, context, private, synced = db.execute("""
+                        newest, context, private, synced, cloud_synced = db.execute("""
                             SELECT (SELECT max(seq) FROM shared_events),
                                    (SELECT max(rowid) FROM rewind_visit_context),
                                    (SELECT max(seq) FROM history_sync),
-                                   EXISTS (SELECT 1 FROM sync_state WHERE name='synced_rewind_history')
+                                   EXISTS (SELECT 1 FROM sync_state WHERE name='synced_rewind_history'),
+                                   EXISTS (SELECT 1 FROM sync_state WHERE name='cloud_rewind_history')
                         """).fetchone()
                         live_revision = newest, context
                         live_changed = live_revision != last_live
@@ -1196,7 +1225,9 @@ class App(QMainWindow):
                         status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
                         history_status = import_status
                         if import_status.startswith("No companion databases found"):
-                            if synced:
+                            if cloud_synced:
+                                history_status = "Using rewind history from your cloud backups."
+                            elif synced:
                                 history_status = "Using rewind history synced from your other PCs."
                             elif config.get("lan", {}).get("history"):
                                 history_status = "Waiting for shared rewind history. Enable history sharing on both PCs."
@@ -1206,12 +1237,8 @@ class App(QMainWindow):
                         if rebuild or live_changed or archive_changed or display != previous_display:
                             self.dispatch.emit("data", (summary, archive, status, history_status, scheduled))
                         previous_display = display
-                        folder = self.cloud_folder
-                        if folder and (self.backup_requested.is_set() or now >= backup_check):
-                            requested = self.backup_requested.is_set()
-                            self.backup_requested.clear()
-                            backup_check = now + 900
-                            self.back_up_database(db, folder, requested)
+                        if check_cloud and self.cloud_folder == folder and not self.stop.is_set():
+                            self.back_up_database(db, folder, requested_backup)
                     except (OSError, sqlite3.Error) as error:
                         status = f"Could not read live activity. Retrying. {error}"
                         if status != previous_display:
@@ -1310,7 +1337,7 @@ class App(QMainWindow):
         self.render_archive()
 
     def generate_rewind(self):
-        if not self.config:
+        if not self.config and not self.cloud_folder:
             self.show_page(2)
             return
         key = self.period, self.recap_date.currentData()
@@ -1402,7 +1429,7 @@ class App(QMainWindow):
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
     def handle_message(self, action, value):
-        if not self.ui_ready and action in {"data", "status", "lan-status", "backup-status"}:
+        if not self.ui_ready and action in {"data", "status", "lan-status", "backup-status", "cloud-sync-status"}:
             self.pending_view.pop(action, None)
             self.pending_view[action] = action, value
             return
@@ -1433,6 +1460,10 @@ class App(QMainWindow):
             folder, message = value
             if self.cloud_folder == folder:
                 self.cloud_status.setText(message)
+        elif action == "cloud-sync-status":
+            folder, message = value
+            if self.cloud_folder == folder:
+                self.cloud_sync_status.setText(message)
         elif action == "update":
             if update_channel(self.config) == "optimized" and release_version(value)[2:] != (0, 0):
                 return

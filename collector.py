@@ -16,6 +16,7 @@ DEFAULT_LOGS = Path.home() / "AppData/LocalLow/VRChat/VRChat"
 STAMP = re.compile(r"^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\s+\w+\s+-\s+\[(Behaviour|RoomManager|NetworkManager|Player)\]\s+(.*)$")
 WORLD = re.compile(r"Joining (wrld_[\w-]+)(?::(\d+))?")
 PERSON = re.compile(r"OnPlayer(Joined|Left) (.+?)(?: \((usr_[\w-]+)\))?$")
+AUTHENTICATED = re.compile(r"User Authenticated: (.+?) \((usr_[0-9a-fA-F-]+)\)$")
 AVATAR = re.compile(r"Switching (.+) to avatar (.+)")
 DOWNLOAD = re.compile(r"Downloaded (avatar|world) (.+?) \(([0-9]+) bytes\)", re.IGNORECASE)
 BUNDLE_DOWNLOAD = re.compile(
@@ -41,6 +42,8 @@ def parse(line):
         record = "name", "", message[26:]
     elif person := PERSON.fullmatch(message):
         record = person[1].lower(), person[3] or person[2], person[2]
+    elif authenticated := AUTHENTICATED.fullmatch(message):
+        record = "self", authenticated[2].lower(), authenticated[1].strip()
     elif message.endswith('" is local') and message.startswith('Initialized PlayerAPI "'):
         record = "self", "", message.split('"', 2)[1]
     elif message.startswith(("OnPlayerLeftRoom", "OnApplicationQuit")):
@@ -138,6 +141,10 @@ def open_store(path):
         if not db.execute("SELECT 1 FROM sync_state WHERE name='invite_history_v1'").fetchone():
             db.execute("DELETE FROM history_imports WHERE source IN ('vrcx','vrcx0','vrcs')")
             db.execute("INSERT INTO sync_state VALUES ('invite_history_v1', '1')")
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='video_titles_v1'").fetchone():
+            db.execute("DELETE FROM history_imports")
+            db.execute("DELETE FROM progress")
+            db.execute("INSERT INTO sync_state VALUES ('video_titles_v1', '1')")
         if not db.execute("SELECT 1 FROM sync_state WHERE name='backfilled'").fetchone():
             rows = db.execute("SELECT file, offset, stamp, kind, key, label FROM events")
             for file, offset, stamp, kind, key, label in rows:

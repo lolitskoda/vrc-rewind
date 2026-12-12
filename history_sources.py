@@ -249,7 +249,8 @@ def read_events(key, path):
             world = spec.label in {"World visits", "World join observations"}
             identity = column("world_id", "WorldId") if world else column("user_id", "UserId", "video_id", "video_url")
             label = (column(spec.world_column, "world_name") if world else
-                     column("display_name", "user_name", "video_name"))
+                     column("video_name", "Title", "VideoTitle") if spec.label == "Video events" else
+                     column("display_name", "user_name"))
             instance = column("location", "instance_id") if world else "NULL"
             payload = column("payload_json", "data")
             duration = column("time") if world and key in AVATAR_SOURCES else "NULL"
@@ -286,7 +287,11 @@ def read_events(key, path):
                     elif raw_kind == "avatar" and isinstance(data, str):
                         kind, name, location = "avatar-switch", data, name
                     elif spec.label == "Video events" or raw_kind == "video":
+                        if raw_kind == "video" and spec.label != "Video events":
+                            name = ""
                         kind = "Video events"
+                        if name:
+                            location = "title:v1"
                         entity = entity or str(data or "")
                     elif isinstance(data, str):
                         entity = entity or hashlib.sha256(data.encode()).hexdigest()
@@ -349,16 +354,24 @@ def distinct_events(rows, *, chronological=False):
                 if not bucket:
                     del indexed[alias]
             yield expired
+        if kind == "Video events":
+            if context != "title:v1":
+                label = ""
+            context = ""
         identity = (hashlib.sha256(entity.encode()).hexdigest() if entity.startswith(("https://", "http://"))
                     else entity.casefold())
         name = label.strip().casefold() if label != entity else ""
         aliases = [(kind, prefix, value) for prefix, value in (("id", identity), ("name", name)) if value]
+        if kind == "Video events":
+            aliases.append((kind, source, stamp))
         candidates = {}
         for alias in aliases:
             for event in indexed.get(alias, {}).values():
                 exact_record = (time == event["time"] and context == event["context"] and
                                 ((identity and identity == event["identity"]) or
-                                 (not identity and not event["identity"] and name)))
+                                 (not identity and not event["identity"] and name) or
+                                 (kind == "Video events" and (not identity or not event["identity"])
+                                  and bool(name) != event["named"])))
                 if ((source not in event["sources"] or exact_record)
                         and (not kind.endswith("-download") or amount == event["amount"])
                         and (not identity or not event["identity"] or identity == event["identity"])
@@ -403,7 +416,8 @@ def combined_history(db, live_events, own_display_name=""):
     longest_visits = {}
     hours = defaultdict(Counter)
     videos = defaultdict(Counter)
-    self_names = {label.strip().casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
+    local_accounts = db.execute("SELECT DISTINCT key, label FROM shared_events WHERE kind='self'").fetchall()
+    self_names = {label.strip().casefold() for _, label in local_accounts if label.strip()}
     if own_display_name.strip():
         self_names.add(own_display_name.strip().casefold())
     metrics = {"visit": "World visits", "joined": "Player events", "left": "Player events",
@@ -413,14 +427,25 @@ def combined_history(db, live_events, own_display_name=""):
                "accessory-download-estimate": "Accessory downloads"}
     order = itemgetter(1, 0)
     live_ordered = sorted(live_events, key=order)
-    self_ids = set()
-    if self_names:
-        self_ids.update(identity.casefold() for _, _, kind, identity, label, _, _ in live_ordered
-                        if kind in {"joined", "left"} and identity.casefold().startswith("usr_")
-                        and label.strip().casefold() in self_names)
-        own_rows = db.execute("SELECT DISTINCT identity, label FROM rewind_events WHERE kind IN ('joined', 'left')")
-        self_ids.update(identity.casefold() for identity, label in own_rows
-                        if identity.casefold().startswith("usr_") and label.strip().casefold() in self_names)
+    self_ids = {key.casefold() for key, _ in local_accounts if key.casefold().startswith("usr_")}
+    if self_names or self_ids:
+        aliases_by_id = defaultdict(set)
+        ids_by_name = defaultdict(set)
+        for identity, label in db.execute("""
+            SELECT identity, label FROM rewind_events WHERE kind IN ('joined', 'left')
+            UNION
+            SELECT key, label FROM shared_events WHERE kind IN ('joined', 'left')
+        """):
+            identity, label = identity.casefold(), label.strip().casefold()
+            if label and identity.startswith("usr_"):
+                aliases_by_id[identity].add(label)
+                ids_by_name[label].add(identity)
+        for name in self_names:
+            candidates = ids_by_name.get(name, set())
+            if len(candidates) == 1:
+                self_ids.update(candidates)
+        for identity in self_ids:
+            self_names.update(aliases_by_id[identity])
     stored = db.execute("SELECT source, stamp, kind, identity, label, instance, amount "
                         "FROM rewind_events ORDER BY stamp, source")
     observations = heapq.merge(stored, live_ordered, key=order)
