@@ -132,6 +132,12 @@ class SyncTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(worker, clients))
+        # A worker can exhaust its concurrent attempts while the file is locked.
+        # Give each PC a turn to publish before checking convergence on all PCs.
+        for client in clients:
+            with closing(self.database(client)) as db:
+                while sync_file(db, str(path)):
+                    pass
         for client in clients:
             with closing(self.database(client)) as db:
                 while sync_file(db, str(path)):
