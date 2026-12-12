@@ -4,7 +4,7 @@ VRC Rewind is a Windows tray app made with Codex. It turns local VRChat logs and
 
 ## Install and configure
 
-1. Download `VRCRewind-Setup.exe` and choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. Setup is the app download published with new releases. [Download Windows Setup](https://github.com/lolitskoda/vrc-rewind/releases/latest/download/VRCRewind-Setup.exe)
+1. Open the newest four-part release, download `VRCRewind-Setup.exe`, and choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. [Releases](https://github.com/lolitskoda/vrc-rewind/releases)
 2. Open it and confirm the VRChat log folder. The default is `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`. Browse to the folder that contains `output_log*.txt` if yours is elsewhere.
 3. To bring in companion history, open **Settings → Companion databases**. Rewind fills in known default paths. Browse to an alternate file or clear a field to disable that source.
 4. Save. By default, Rewind starts in the tray when you sign in to Windows. Close the window to keep collecting. Use the tray menu to return to Settings or quit.
@@ -95,7 +95,9 @@ Visible versions use **big revision · optimization revision · feature revision
 
 The initial four-part version is **1.1.5.14**. The fix count is seeded from 14 distinct corrections shipped since 1.0.0, including six update, installer, and sync corrections; three rewind discovery and saved-report fixes; and five event deduplication, layout, people ranking, avatar import, and download parsing fixes.
 
-For a release, update `VERSION` and advance the separate three-part `UPDATE_VERSION` in `app.py`, then push to `main`. GitHub uses the four-part version as its release title and the three-part tag for downloads and update ordering. This keeps existing updaters working through the change. The workflow also builds Windows Setup with the visible version and publishes the checksum manifest on the `release-updates` branch.
+For a release, update `VERSION` in `app.py` and push to `main`. GitHub release tags, titles, and Setup use the same four-part version. The workflow publishes the checksum manifest on the `version-updates` branch.
+
+GitHub's **Latest** badge and the legacy `release-updates` feed point permanently to **v1.6.1**. It installs the same app as **v1.1.5.15**, which can discover four-part releases. This gives older clients a one-time stepping stone, including copies already on v1.6.0. v0.1.0 and v0.2.0 still need a one-time Setup run because they can only show update notices.
 
 ## Test and benchmark
 

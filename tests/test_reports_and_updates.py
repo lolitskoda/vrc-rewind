@@ -70,16 +70,15 @@ class ScheduleTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
-    def test_four_part_display_version_keeps_a_three_part_update_tag(self):
-        self.assertEqual(len(app.VERSION), 4)
-        self.assertEqual(len(app.UPDATE_VERSION), 3)
-        self.assertEqual(app.release_display_version({"tag_name": "v1.6.0", "name": "v1.1.5.14"}), "v1.1.5.14")
-        self.assertEqual(app.release_display_version({"tag_name": "v1.5.0", "name": "Previous release"}), "v1.5.0")
+    def test_four_part_version_comparison_rejects_legacy_tags(self):
+        self.assertEqual(app.release_version(app.VERSION_TAG), app.VERSION)
+        self.assertFalse(app.release_version("v1.6.1"))
+        self.assertGreater(app.release_version("v1.1.5.16"), app.release_version("v1.1.5.15"))
 
     def test_poll_checks_every_ten_minutes_and_auto_install_runs_once_per_day(self):
         dispatch = unittest.mock.Mock()
         window = SimpleNamespace(checking=False, setup_downloading=False, config={"updates": True}, dispatch=dispatch)
-        release = {"tag_name": "v99.0.0", "display_version": "v1.1.5.15"}
+        release = {"tag_name": "v1.1.5.16"}
         run_inline = lambda *, target, daemon: SimpleNamespace(start=target)
         with (
             tempfile.TemporaryDirectory() as folder,
@@ -96,8 +95,8 @@ class UpdateTests(unittest.TestCase):
             app.App.check_updates(window, False)
             self.assertEqual(fetch.call_count, 2)
             stage.assert_called_once()
-            dispatch.emit.assert_any_call("update", "v1.1.5.15")
-            dispatch.emit.assert_any_call("setup-update", ("v99.0.0", release, False, False))
+            dispatch.emit.assert_any_call("update", "v1.1.5.16")
+            dispatch.emit.assert_any_call("setup-update", ("v1.1.5.16", release, False, False))
             window.checking = False
             app.App.check_updates(window, True)
             self.assertEqual(stage.call_count, 2)
@@ -108,8 +107,7 @@ class UpdateTests(unittest.TestCase):
             check.assert_called_once_with(False)
             schedule.assert_called_once_with(600000, window.periodic_update)
 
-    def manifest(self, name="VRCRewind-Setup.exe", content=b"fixture"):
-        tag = app.UPDATE_TAG
+    def manifest(self, name="VRCRewind-Setup.exe", content=b"fixture", tag=app.VERSION_TAG):
         return {"tag_name": tag, "assets": [{
             "name": name, "size": len(content), "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
             "browser_download_url": f"{app.RELEASES}/download/{tag}/{name}",
@@ -118,30 +116,35 @@ class UpdateTests(unittest.TestCase):
     def test_manifest_uses_the_update_branch_and_rejects_wrong_version(self):
         payload = json.dumps(self.manifest()).encode()
         with patch("app.urlopen", return_value=io.BytesIO(payload)) as request:
-            self.assertEqual(app.release_manifest()["tag_name"], app.UPDATE_TAG)
-            self.assertTrue(request.call_args.args[0].full_url.endswith("/release-updates/rewind-update.json"))
+            self.assertEqual(app.release_manifest()["tag_name"], app.VERSION_TAG)
+            self.assertTrue(request.call_args.args[0].full_url.endswith("/version-updates/rewind-update.json"))
         with patch("app.urlopen", side_effect=[io.BytesIO(payload), io.BytesIO(payload)]):
             with self.assertRaises(ValueError):
                 app.release_manifest("v0.0.1")
-        with patch("app.urlopen", side_effect=[io.BytesIO(b" " * 17000), io.BytesIO(b" " * 262145)]):
+        with patch("app.urlopen", side_effect=[io.BytesIO(b" " * 17000), io.BytesIO(b" " * 524289)]):
             with self.assertRaises(ValueError):
                 app.release_manifest()
 
-    def test_missing_feed_uses_github_release_api(self):
-        payload = json.dumps(self.manifest()).encode()
+    def test_missing_feed_uses_newest_valid_four_part_github_release(self):
+        current = self.manifest()
+        next_release = self.manifest(tag="v1.1.5.16")
+        bridge = self.manifest(tag="v1.6.1")
+        prerelease = dict(self.manifest(tag="v1.1.5.17"), prerelease=True)
+        invalid = self.manifest(name="unexpected.exe", tag="v1.1.5.18")
+        payload = json.dumps([bridge, prerelease, next_release, current, invalid]).encode()
         missing = HTTPError(app.UPDATE_MANIFEST, 404, "not found", None, None)
         with patch("app.urlopen", side_effect=[missing, io.BytesIO(payload)]) as request:
-            self.assertEqual(app.release_manifest()["tag_name"], app.UPDATE_TAG)
+            self.assertEqual(app.release_manifest()["tag_name"], next_release["tag_name"])
             self.assertEqual([call.args[0].full_url for call in request.call_args_list],
-                             [app.UPDATE_MANIFEST, f"{app.RELEASE_API}/latest"])
+                             [app.UPDATE_MANIFEST, app.RELEASE_LIST])
 
     def test_manual_check_falls_back_to_feed_when_github_api_is_rate_limited(self):
         payload = json.dumps(self.manifest()).encode()
-        limit = HTTPError(f"{app.RELEASE_API}/latest", 403, "rate limited", None, None)
+        limit = HTTPError(app.RELEASE_LIST, 403, "rate limited", None, None)
         with patch("app.urlopen", side_effect=[limit, io.BytesIO(payload)]) as request:
-            self.assertEqual(app.release_manifest(fresh=True)["tag_name"], app.UPDATE_TAG)
+            self.assertEqual(app.release_manifest(fresh=True)["tag_name"], app.VERSION_TAG)
             self.assertEqual([call.args[0].full_url for call in request.call_args_list],
-                             [f"{app.RELEASE_API}/latest", app.UPDATE_MANIFEST])
+                             [app.RELEASE_LIST, app.UPDATE_MANIFEST])
 
     def test_background_install_failure_opens_visible_setup_in_same_directory(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -182,12 +185,12 @@ class UpdateTests(unittest.TestCase):
             root = Path(folder)
             with patch("app.urlopen", return_value=io.BytesIO(b"invalid")):
                 with self.assertRaises(ValueError):
-                    app.stage_download(manifest, app.UPDATE_TAG, "VRCRewind-Setup.exe", root, ".exe")
+                    app.stage_download(manifest, app.VERSION_TAG, "VRCRewind-Setup.exe", root, ".exe")
             self.assertEqual(list(root.iterdir()), [])
             with patch("app.urlopen", return_value=io.BytesIO(b"fixture")):
-                staged = app.stage_download(manifest, app.UPDATE_TAG, "VRCRewind-Setup.exe", root, ".exe")
+                staged = app.stage_download(manifest, app.VERSION_TAG, "VRCRewind-Setup.exe", root, ".exe")
             self.assertEqual(staged.read_bytes(), b"fixture")
             manifest["assets"][0]["browser_download_url"] = "https://example.invalid/file.exe"
             with patch("app.urlopen") as request, self.assertRaises(ValueError):
-                app.stage_download(manifest, app.UPDATE_TAG, "VRCRewind-Setup.exe", root, ".exe")
+                app.stage_download(manifest, app.VERSION_TAG, "VRCRewind-Setup.exe", root, ".exe")
             request.assert_not_called()
