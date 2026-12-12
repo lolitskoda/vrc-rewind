@@ -11,7 +11,7 @@ from report import activity_bins, world_table
 from themes import THEMES
 
 
-def image_sections(period, stamp, live, history, theme=THEMES["purple"]):
+def image_sections(period, stamp, live, history, theme=THEMES["purple"], *, comparison=None):
     sections = {}
     if live is not None:
         visits, worlds, players, days, top_worlds, calendar = live
@@ -28,7 +28,67 @@ def image_sections(period, stamp, live, history, theme=THEMES["purple"]):
             continue
         table = world_table(summary["worlds"]) if summary["worlds"] else ""
         sections[key] = (f"{HISTORY_SOURCES[key].name} history", summary["counts"].items(), table)
+    if comparison:
+        sections["comparison"] = comparison_card(period, comparison)
     return sections
+
+
+def comparison_card(period, comparison):
+    start, elapsed, metrics = comparison
+    note = (f"Compared with the first {elapsed} {'day' if elapsed == 1 else 'days'} of the previous period."
+            if elapsed else "Compared with the previous completed period.")
+    rows = "".join(f"<tr><td>{escape(name)}</td><td>{current:,}</td><td>{prior:,}</td>"
+                   f"<td>{current - prior:+,}</td></tr>" for name, current, prior in metrics)
+    headings = "<tr><th>Metric</th><th>This period</th><th>Previous</th><th>Change</th></tr>"
+    title = f"Compared to last {dict(Weekly='week', Monthly='month', Yearly='year')[period]}"
+    return title, (), f'<p>{note} Previous period started {start:%b %d, %Y}.</p><table width="100%">{headings}{rows}</table>'
+
+
+def sessions_card(sessions, day=None):
+    entries = [entry for entry in sessions if not day or entry["day"] == day]
+    recent = entries[-8:]
+    rows = "".join(
+        f"<tr><td>{row['day']}<br>{row['first']}–{row['last']}</td>"
+        f"<td>{escape(row['world'] or '—')}</td><td>{row['events']:,}</td></tr>"
+        for row in reversed(recent)
+    )
+    headings = "<tr><th>When (local)</th><th>Most-visited world</th><th>Events</th></tr>"
+    description = ("A new estimated session starts after a gap longer than 45 minutes between recorded gameplay events, or at midnight. "
+                   "A session's span measures time between its first and last recorded events.")
+    if len(entries) > len(recent):
+        description += " Showing the latest eight sessions. Choose a day to explore earlier sessions."
+    longest = max((entry["elapsed"] for entry in entries), default=0)
+    if longest:
+        description += f" Longest recorded span: {format_duration(longest)}."
+    table = f'<table width="100%">{headings}{rows}</table>' if entries else ""
+    return "Sessions", [("Estimated sessions", len(entries))], f"<p>{escape(description)}</p>{table}"
+
+
+def hidden_names(history):
+    summary = history.get("combined", {})
+    if not summary:
+        return {}
+    cleaned = dict(summary)
+    aliases = {}
+
+    def alias(category, name):
+        labels = aliases.setdefault(category, {})
+        if name and name not in labels:
+            labels[name] = f"{category} {len(labels) + 1}"
+        return labels.get(name, "")
+
+    for category, keys in (
+        ("World", ("worlds", "world_time")),
+        ("Person", ("people",)),
+        ("Video", ("videos",)),
+        ("Avatar", ("avatars", "own_avatars", "avatar_wear", "avatar_lifetime")),
+    ):
+        for key in keys:
+            cleaned[key] = [(alias(category, name), value) for name, value in summary.get(key, ())]
+    elapsed, name = summary.get("longest_visit", (0, ""))
+    cleaned["longest_visit"] = elapsed, alias("World", name)
+    cleaned["sessions"] = [dict(row, world=alias("World", row["world"])) for row in summary.get("sessions", ())]
+    return {"combined": cleaned}
 
 
 def ranked_table(rows, heading, count_label):
@@ -61,11 +121,43 @@ def activity_chart(bins, theme):
         painter.fillRect(QRectF(index * width, 76 - height, max(2, width - 3), max(2, height)),
                          QColor(("#c4e884" if theme is THEMES["purple"] else theme.emphasis) if count else theme.chart_empty))
     painter.end()
+    return image_markup(image, "Activity over time")
+
+
+def image_markup(image, alternative):
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     image.save(buffer, "PNG")
     payload = b64encode(bytes(buffer.data())).decode("ascii")
-    return f'<p><img src="data:image/png;base64,{payload}" width="300" height="82" alt="Activity over time"></p>'
+    return (f'<p><img src="data:image/png;base64,{payload}" width="{image.width()}" height="{image.height()}" '
+            f'alt="{escape(alternative)}"></p>')
+
+
+def calendar_card(period, stamp, calendar, theme):
+    start = date.fromisoformat(stamp)
+    days = (period_deadline(period, start) - start).days
+    offset = (start.weekday() + 1) % 7
+    weeks = (days + offset + 6) // 7
+    yearly = period == "Yearly"
+    spacing = 5 if yearly else 21
+    cols, rows = (weeks, 7) if yearly else (7, weeks)
+    image = QImage(cols * spacing, rows * spacing, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    peak = max(calendar.values(), default=1)
+    for index in range(days):
+        day = (start + timedelta(days=index)).isoformat()
+        count = calendar.get(day, 0)
+        week, weekday = divmod(index + offset, 7)
+        x, y = (week, weekday) if yearly else (weekday, week)
+        color = QColor(theme.emphasis if count else theme.chart_empty)
+        if count:
+            color.setAlpha(round(95 + 160 * (count / peak) ** 0.45))
+        painter.fillRect(QRectF(x * spacing, y * spacing, spacing - 2, spacing - 2), color)
+    painter.end()
+    note = ("Each square is a day. Brighter squares show more recorded activity. "
+            "Weeks run Sunday through Saturday. Pick a date to see its totals.")
+    return "Activity calendar", (), image_markup(image, "Calendar of recorded activity") + f"<p>{note}</p>"
 
 
 def combined_sections(period, stamp, summary, theme):
@@ -122,6 +214,10 @@ def combined_sections(period, stamp, summary, theme):
         sections["activity"] = ("Activity", activity.items(), activity_chart(bins, theme) + (
             ranked_table(busiest_bins, f"Busiest {interval}s", "Events") if busiest_bins else ""
         ))
+    if calendar:
+        sections["calendar"] = calendar_card(period, stamp, calendar, theme)
+    if sessions := summary.get("sessions"):
+        sections["sessions"] = sessions_card(sessions)
     if summary["worlds"]:
         world_counts = [("Unique worlds", summary.get("unique_worlds", len(summary["worlds"]))),
                         ("Worlds revisited", summary.get("revisited_worlds", 0))]

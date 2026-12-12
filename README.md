@@ -2,6 +2,8 @@
 
 VRC Rewind is a Windows tray app made with Codex. It turns local VRChat logs and companion history into a live dashboard and offline rewinds. You can export PNGs and optionally share recorded activity between your own PCs.
 
+**Current version: 2.0.0.0** · [Download Windows Setup](https://github.com/lolitskoda/vrc-rewind/releases/download/v2.0.0.0/VRCRewind-Setup.exe)
+
 ## Install and configure
 
 1. Open the newest four-part release, download `VRCRewind-Setup.exe`, and choose **Install for me only** or **Install for all users**. The all-users option needs administrator approval. [Releases](https://github.com/lolitskoda/vrc-rewind/releases)
@@ -23,7 +25,9 @@ Automatic reports use each PC’s local clock.
 | Monthly | First day of the month | The previous calendar month |
 | Yearly | December 2 | January 1 through December 1 |
 
-December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Download PNG** saves the full report, a single section, or each section as a separate image. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Export** saves the full report, a single section, or separate PNGs for all sections. It also saves daily counts as CSV. **Hide names and titles in PNG exports** replaces world, player, avatar, and video names with numbered labels while retaining dates and counts. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
+
+The **Activity calendar** shows which days were most active. **Sessions** groups gameplay events by day and splits sessions after gaps longer than 45 minutes. Session spans measure recorded activity. Select a date to examine its sessions. When you have history for both periods, **Compared to last week/month/year** shows what changed. An open period uses the same number of elapsed days in the previous period.
 
 Weekly, Monthly, and Yearly use the same responsive card layout. Use the section picker to explore highlights, activity, top worlds, people, avatars, and downloads. **Activity** can focus on an individual day, and **Surprise me** picks a recorded day. **Sync history now** imports configured companion databases and asks the saved LAN connection or shared file for updates. Shared history appears even on a PC without companion apps.
 

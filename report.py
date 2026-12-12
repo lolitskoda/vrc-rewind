@@ -1,7 +1,17 @@
+import csv
 from datetime import date, timedelta
 from html import escape
 from history_sources import HISTORY_SOURCES
 from recap_schedule import period_deadline
+
+
+def save_daily_csv(path, days):
+    metrics = sorted({metric for counts in days.values() for metric in counts})
+    with path.open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["Date", "Total events", *metrics])
+        for day, counts in sorted(days.items()):
+            writer.writerow([day, sum(counts.values()), *(counts.get(metric, 0) for metric in metrics)])
 
 
 def activity_bins(period, start, calendar):

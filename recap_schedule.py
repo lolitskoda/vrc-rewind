@@ -24,6 +24,45 @@ def recap_periods(day):
     return periods.items()
 
 
+def previous_period(period, start):
+    if period == "Weekly":
+        return start - timedelta(days=7)
+    if period == "Monthly":
+        return (start - timedelta(days=1)).replace(day=1)
+    return start.replace(year=start.year - 1)
+
+
+def comparison_period(period, stamp, history, today):
+    start = date.fromisoformat(stamp)
+    if start.year <= 1:
+        return None
+    previous = previous_period(period, start)
+    current_data = history.get((period, stamp), {}).get("combined", {}).get("days")
+    previous_data = history.get((period, previous.isoformat()), {}).get("combined", {}).get("days")
+    if not current_data or not previous_data:
+        return None
+    partial = start <= today < period_deadline(period, start)
+    elapsed = (today - start).days + 1 if partial else None
+
+    def metrics(data, beginning):
+        values = [counts for day, counts in data.items()
+                  if elapsed is None or (date.fromisoformat(day) - beginning).days < elapsed]
+        if not values:
+            return {}
+        return {
+            "Active days": len(values),
+            "World visits": sum(row.get("World visits", 0) for row in values),
+            "Player events": sum(row.get("Player events", 0) for row in values),
+            "Video plays": sum(row.get("Video events", 0) for row in values),
+        }
+
+    current, earlier = metrics(current_data, start), metrics(previous_data, previous)
+    if not current or not earlier:
+        return None
+    return previous, elapsed, [(name, value, earlier[name]) for name, value in current.items()
+                               if value or earlier[name]]
+
+
 def scheduled_periods(today, recorded):
     current = period_starts(today)
     recent = {

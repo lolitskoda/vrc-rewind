@@ -11,6 +11,21 @@ from history_sources import combined_history, default_source_paths, history_path
 
 
 class HistorySourcesTests(unittest.TestCase):
+    def test_sessions_split_on_idle_time_and_ignore_invite_only_activity(self):
+        events = [
+            ("vrcx", "2026-11-12T18:00:00", "visit", "wrld_sample", "Sample", "", 1),
+            ("vrcx", "2026-11-12T18:10:00", "joined", "usr_fixture", "Friend", "", 1),
+            ("vrcx", "2026-11-12T18:50:00", "Invites received", "notice", "", "", 1),
+            ("vrcx", "2026-11-12T19:05:00", "visit", "wrld_other", "Other", "", 1),
+            ("vrcx", "2026-11-13T09:00:00", "Invites received", "notice2", "", "", 1),
+        ]
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            with db:
+                db.executemany("INSERT INTO rewind_events VALUES (?,?,?,?,?,?,?)", events)
+            sessions = combined_history(db, [])[("Monthly", "2026-11-01")]["combined"]["sessions"]
+            self.assertEqual([(row["first"], row["events"]) for row in sessions], [("18:00", 2), ("19:05", 1)])
+            self.assertEqual(sessions[0]["elapsed"], 600000)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -33,13 +33,13 @@ from PySide6.QtWidgets import (
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
 from cloud_backup import STORAGE_ESTIMATE, backup_files, backup_target, detected_folders, import_cloud_backups, save_backup
 from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
-from recap_schedule import period_starts, scheduled_periods
+from recap_schedule import comparison_period, period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
-from report import save_report
-from report_image import image_sections, render_rewind_image, save_rewind_image
+from report import save_daily_csv, save_report
+from report_image import hidden_names, image_sections, render_rewind_image, save_rewind_image, sessions_card
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 2, 2)
+VERSION = (2, 0, 0, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -575,7 +575,7 @@ class App(QMainWindow):
         empty_layout.addWidget(self.empty_text)
         empty_layout.addWidget(button("Generate rewind", self.generate_rewind, "accent"), alignment=Qt.AlignmentFlag.AlignLeft)
         content.addWidget(self.empty)
-        self.download_rewind = QPushButton("Download PNG")
+        self.download_rewind = QPushButton("Export")
         self.download_menu = QMenu(self.download_rewind)
         self.download_rewind.setMenu(self.download_menu)
         report_controls = QHBoxLayout()
@@ -593,6 +593,8 @@ class App(QMainWindow):
         report_controls.addWidget(self.surprise)
         report_controls.addStretch()
         content.addLayout(report_controls)
+        self.hide_export_names = QCheckBox("Hide names and titles in PNG exports")
+        content.addWidget(self.hide_export_names)
         self.saved_rewind = RewindPreview()
         self.preview_resize = QTimer(self)
         self.preview_resize.setSingleShot(True)
@@ -1362,7 +1364,9 @@ class App(QMainWindow):
             except (OSError, UnicodeError):
                 pass
         theme = THEMES[self.theme]
-        sections = image_sections(*key, None, history, theme)
+        comparison = comparison_period(*key, self.history, date.today())
+        sections = image_sections(*key, None, history, theme, comparison=comparison)
+        self.hide_export_names.setVisible(bool(history))
         selected = self.explore.currentData()
         self.explore.blockSignals(True)
         self.explore.clear()
@@ -1383,14 +1387,19 @@ class App(QMainWindow):
         self.explore_day.setCurrentIndex(max(0, self.explore_day.findData(picked_day)))
         picked_day = self.explore_day.currentData()
         self.explore_day.blockSignals(False)
-        self.explore_day.setVisible(bool(details) and selected == "activity")
+        self.explore_day.setVisible(bool(details) and selected in {"activity", "calendar", "sessions"})
         self.surprise.setVisible(bool(details))
         shown = sections.values() if not selected else [sections[selected]]
         if selected == "activity" and picked_day in details:
             shown = [(date.fromisoformat(picked_day).strftime("Activity on %b %d"), details[picked_day].items(), "")]
+        if selected == "calendar" and picked_day in details:
+            shown = [sections["calendar"], (date.fromisoformat(picked_day).strftime("Activity on %b %d"),
+                                            details[picked_day].items(), "")]
+        if selected == "sessions" and picked_day in details:
+            shown = [sessions_card(history["combined"]["sessions"], picked_day)]
         if history or generated:
             width = max(440, (self.saved_rewind.width() // 16) * 16)
-            preview = key, history, archived, selected, picked_day, width, self.theme
+            preview = key, history, archived, selected, picked_day, width, self.theme, comparison
             if preview != self.preview_data:
                 try:
                     self.saved_rewind.set_image(render_rewind_image(*key, shown, archived, scale=1, width=width, theme=theme))
@@ -1398,15 +1407,34 @@ class App(QMainWindow):
                 except OSError:
                     self.saved_rewind.hide()
         self.download_menu.clear()
-        self.download_menu.addAction("Full rewind", lambda: self.export_rewind(key, sections, archived))
+        self.download_menu.addAction("Full rewind (PNG)",
+                                     lambda: self.export_rewind(key, sections, archived, history=history, comparison=comparison))
         if sections:
             individual = self.download_menu.addMenu("Individual sections")
-            individual.addAction("Save all sections", lambda: self.export_rewind(key, sections, separate=True))
+            individual.addAction("Save all sections", lambda: self.export_rewind(
+                key, sections, separate=True, history=history, comparison=comparison))
             for name, (title, _, _) in sections.items():
                 individual.addAction(title, lambda checked=False, name=name:
-                                     self.export_rewind(key, {name: sections[name]}, suffix=name))
+                                     self.export_rewind(key, {name: sections[name]}, suffix=name,
+                                                        history=history, comparison=comparison))
+        if details:
+            self.download_menu.addAction("Daily activity (CSV)", lambda: self.export_daily(key, details))
 
-    def export_rewind(self, key, sections, archived="", *, suffix="", separate=False):
+    def export_daily(self, key, days):
+        basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}-activity.csv"
+        selected, _ = QFileDialog.getSaveFileName(self, "Save daily activity", basename, "CSV file (*.csv)")
+        if selected:
+            path = Path(selected)
+            try:
+                save_daily_csv(path if path.suffix.lower() == ".csv" else path.with_suffix(".csv"), days)
+            except OSError as error:
+                QMessageBox.warning(self, "Could not save daily activity", str(error))
+
+    def export_rewind(self, key, sections, archived="", *, suffix="", separate=False, history=None, comparison=None):
+        if self.hide_export_names.isChecked() and history:
+            safe = image_sections(*key, None, hidden_names(history), THEMES[self.theme], comparison=comparison)
+            sections = {name: safe[name] for name in sections}
+            archived = ""
         basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}"
         try:
             if separate:

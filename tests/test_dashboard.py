@@ -179,7 +179,14 @@ class DashboardTests(unittest.TestCase):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
                         self.assertNotEqual(image, full)
-                    self.assertEqual(set(sections), {"highlights", "activity", "worlds"})
+                    self.assertEqual(set(sections), {"highlights", "activity", "calendar", "worlds", "sessions"})
+                    window.explore.setCurrentIndex(window.explore.findData("sessions"))
+                    self.assertFalse(window.explore_day.isHidden())
+                    with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(root / "activity.csv"), "")):
+                        window.download_menu.actions()[-1].trigger()
+                    csv = (root / "activity.csv").read_text(encoding="utf-8-sig")
+                    self.assertIn(day.isoformat(), csv)
+                    self.assertNotIn("VRCX Test World", csv)
                     counts = [("World visits", 823), ("Player events", 7559), ("Video events", 2119)]
                     cards = [("Activity", counts, ""), ("Top worlds", (), "")]
                     narrow = app.render_rewind_image(*key, cards, scale=1, width=480)

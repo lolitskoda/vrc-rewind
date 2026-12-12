@@ -14,10 +14,24 @@ from urllib.error import HTTPError
 
 import app
 from report import activity_bins, render_report, save_report
-from recap_schedule import period_deadline, recap_periods, scheduled_periods
+from recap_schedule import comparison_period, period_deadline, recap_periods, scheduled_periods
+from report_image import hidden_names
 
 
 class ReportTests(unittest.TestCase):
+    def test_hide_names_replaces_person_world_video_avatar_and_session_labels(self):
+        report = {"combined": {
+            "worlds": [("Secret world", 5)], "world_time": [("Secret world", 1234)],
+            "people": [("Secret person", 1)], "videos": [("Secret title", 1)],
+            "own_avatars": [("Secret avatar", 1)], "longest_visit": (1234, "Secret world"),
+            "sessions": [{"day": "2026-11-10", "world": "Secret world"}],
+        }}
+        masked = hidden_names(report)["combined"]
+        self.assertNotIn("Secret", str(masked))
+        self.assertEqual(masked["worlds"], [("World 1", 5)])
+        self.assertEqual(masked["sessions"][0]["world"], "World 1")
+        self.assertEqual(report["combined"]["worlds"][0][0], "Secret world")
+
     def test_leap_day_and_year_bins_include_all_days(self):
         self.assertEqual(len(activity_bins("Monthly", date(2024, 2, 1), {})), 29)
         self.assertEqual(sum(count for _, count in activity_bins("Yearly", date(2024, 1, 1),
@@ -49,6 +63,21 @@ class ReportTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_open_period_comparison_uses_same_elapsed_days(self):
+        history = {
+            ("Monthly", "2026-12-01"): {"combined": {"days": {"2026-12-01": {"World visits": 2}}}},
+            ("Monthly", "2026-11-01"): {"combined": {"days": {
+                "2026-11-01": {"World visits": 1}, "2026-11-13": {"World visits": 9},
+            }}},
+        }
+        previous, elapsed, rows = comparison_period("Monthly", "2026-12-01", history, date(2026, 12, 2))
+        self.assertEqual(previous, date(2026, 11, 1))
+        self.assertEqual(elapsed, 2)
+        self.assertIn(("World visits", 2, 1), rows)
+        _, elapsed, rows = comparison_period("Monthly", "2026-12-01", history, date(2027, 1, 1))
+        self.assertIsNone(elapsed)
+        self.assertIn(("World visits", 2, 10), rows)
+
     def test_sunday_and_monthly_rollovers_and_catchup(self):
         weekly = ("Weekly", "2026-10-25")
         monthly = ("Monthly", "2026-10-01")
