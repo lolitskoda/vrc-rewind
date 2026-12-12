@@ -6,6 +6,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QTextDocument
 
 from history_sources import HISTORY_SOURCES, INVITE_METRICS, INVITE_TYPES
+from png_style import read_background
 from recap_schedule import period_deadline
 from report import activity_bins, world_table
 from themes import THEMES
@@ -299,7 +300,20 @@ def card_document(counts, table, background, accent, width, theme):
     return doc
 
 
-def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, width=1040, theme=THEMES["purple"]):
+def paint_background(painter, image, bounds, opacity):
+    ratio = bounds.width() / bounds.height()
+    width = min(image.width(), image.height() * ratio)
+    height = width / ratio
+    crop = QRectF((image.width() - width) / 2, (image.height() - height) / 2, width, height)
+    painter.save()
+    painter.setOpacity(opacity)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.drawImage(bounds, image, crop)
+    painter.restore()
+
+
+def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, width=1040,
+                        theme=THEMES["purple"], background_image=""):
     start = date.fromisoformat(stamp)
     end = period_deadline(period, start) - timedelta(days=1)
     sections = list(sections) or [("Saved rewind", (), archived_html or "<p>No recorded activity.</p>")]
@@ -333,7 +347,9 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
         cards.extend((QRectF(x, top, card_width, height), title, background, doc)
                      for x, title, background, doc in row_cards)
         top += height + gap
-    image = QImage(scale * width, scale * (top + margin - gap), QImage.Format.Format_RGB32)
+    height = top + margin - gap
+    background_photo = read_background(background_image) if background_image else None
+    image = QImage(scale * width, scale * height, QImage.Format.Format_RGB32)
     if image.isNull():
         raise OSError("Could not allocate the rewind image.")
     image.fill(QColor("#11121a" if theme is THEMES["purple"] else theme.surface))
@@ -341,6 +357,8 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
     try:
         painter.scale(scale, scale)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if background_photo is not None:
+            paint_background(painter, background_photo, QRectF(0, 0, width, height), 0.25)
         painter.setPen(QColor(theme.text))
         painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
         painter.drawText(margin, 30, "VRC REWIND")
@@ -355,6 +373,8 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
         painter.fillPath(clip, gradient)
         painter.save()
         painter.setClipPath(clip)
+        if background_photo is not None:
+            paint_background(painter, background_photo, hero, 0.5)
         painter.translate(hero.right() - 120, hero.center().y())
         painter.rotate(-21)
         rings = QColor("#a99eff" if theme is THEMES["purple"] else theme.emphasis)
@@ -387,7 +407,7 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
     return image
 
 
-def save_rewind_image(path, period, stamp, sections, archived_html="", *, theme=THEMES["purple"]):
-    image = render_rewind_image(period, stamp, sections, archived_html, theme=theme)
+def save_rewind_image(path, period, stamp, sections, archived_html="", *, theme=THEMES["purple"], background_image=""):
+    image = render_rewind_image(period, stamp, sections, archived_html, theme=theme, background_image=background_image)
     if not image.save(str(path), "PNG"):
         raise OSError(f"Could not save {path.name}.")

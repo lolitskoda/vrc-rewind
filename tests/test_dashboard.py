@@ -166,6 +166,7 @@ class DashboardTests(unittest.TestCase):
                     window.theme_choice.setCurrentIndex(window.theme_choice.findData("ocean"))
                     preview = window.saved_rewind.pixmap().toImage()
                     self.assertEqual(preview.pixelColor(0, 0).name(), app.THEMES["ocean"].surface)
+                    window.write_config(dict(window.config, png_styles={"worlds": {"surface": "#123456"}}))
                     self.assertEqual(window.history[key]["combined"]["counts"]["World visits"], 2)
                     sections = app.image_sections(*key, None, window.history[key])
                     with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(root / "full.png"), "")):
@@ -179,6 +180,8 @@ class DashboardTests(unittest.TestCase):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
                         self.assertNotEqual(image, full)
+                        self.assertEqual(image.pixelColor(0, 0).name(),
+                                         "#123456" if source == "worlds" else app.THEMES["ocean"].surface)
                     self.assertEqual(set(sections), {"highlights", "activity", "calendar", "worlds", "sessions"})
                     window.explore.setCurrentIndex(window.explore.findData("sessions"))
                     self.assertFalse(window.explore_day.isHidden())

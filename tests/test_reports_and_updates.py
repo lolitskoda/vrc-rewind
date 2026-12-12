@@ -15,10 +15,35 @@ from urllib.error import HTTPError
 import app
 from report import activity_bins, render_report, save_report
 from recap_schedule import comparison_period, period_deadline, recap_periods, scheduled_periods
-from report_image import hidden_names
+from png_style import export_style, read_styles
+from report_image import hidden_names, render_rewind_image
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication
+from themes import THEMES
 
 
 class ReportTests(unittest.TestCase):
+    def test_png_background_and_per_section_inheritance(self):
+        qt = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            background = Path(folder) / "background.png"
+            sample = QImage(40, 50, QImage.Format.Format_RGB32)
+            sample.fill(QColor("#ffffff"))
+            self.assertTrue(sample.save(str(background)))
+            styles = read_styles({"default": {"surface": "#123456", "background_image": str(background)},
+                                  "worlds": {"background_image": "", "emphasis": "#fedcba"}})
+            full_theme, photo = export_style(THEMES["purple"], styles, "full")
+            world_theme, no_photo = export_style(THEMES["purple"], styles, "worlds")
+            self.assertEqual(world_theme.surface, "#123456")
+            self.assertEqual(world_theme.emphasis, "#fedcba")
+            self.assertEqual(no_photo, "")
+            key = "Weekly", "2026-12-06"
+            sections = [("Top worlds", (), "")]
+            plain = render_rewind_image(*key, sections, theme=world_theme, scale=1)
+            with_photo = render_rewind_image(*key, sections, theme=full_theme, background_image=photo, scale=1)
+            self.assertEqual(plain.pixelColor(0, 0).name(), "#123456")
+            self.assertNotEqual(with_photo.pixelColor(0, 0), plain.pixelColor(0, 0))
+
     def test_hide_names_replaces_person_world_video_avatar_and_session_labels(self):
         report = {"combined": {
             "worlds": [("Secret world", 5)], "world_time": [("Secret world", 1234)],

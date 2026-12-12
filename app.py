@@ -35,11 +35,12 @@ from cloud_backup import STORAGE_ESTIMATE, backup_files, backup_target, detected
 from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
 from recap_schedule import comparison_period, period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
+from png_style import PngAppearanceDialog, export_style, read_styles
 from report import save_daily_csv, save_report
 from report_image import hidden_names, image_sections, render_rewind_image, save_rewind_image, sessions_card
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (2, 0, 0, 0)
+VERSION = (2, 0, 1, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -1173,7 +1174,7 @@ class App(QMainWindow):
                             if rebuild and not import_status:
                                 import_status = "Companion history sync complete."
                             archive_paths, archive_check = paths, now + 3600
-                        count = scanner.collect(db, Path(config["logs"]))
+                        count = scanner.collect(db, Path(config.get("logs") or DEFAULT_LOGS))
                         newest, context, private, synced, cloud_synced = db.execute("""
                             SELECT (SELECT max(seq) FROM shared_events),
                                    (SELECT max(rowid) FROM rewind_visit_context),
@@ -1417,6 +1418,8 @@ class App(QMainWindow):
                 individual.addAction(title, lambda checked=False, name=name:
                                      self.export_rewind(key, {name: sections[name]}, suffix=name,
                                                         history=history, comparison=comparison))
+        self.download_menu.addAction("PNG appearance…",
+                                     lambda: self.edit_png_appearance(key, sections, archived, history, comparison))
         if details:
             self.download_menu.addAction("Daily activity (CSV)", lambda: self.export_daily(key, details))
 
@@ -1430,21 +1433,51 @@ class App(QMainWindow):
             except OSError as error:
                 QMessageBox.warning(self, "Could not save daily activity", str(error))
 
+    def styled_export(self, key, sections, history, comparison, styles, scope, cache=None):
+        base_theme = THEMES[self.theme]
+        theme, background = export_style(base_theme, styles, scope)
+        if history and (self.hide_export_names.isChecked() or theme != base_theme):
+            styled = cache.get(theme) if cache is not None else None
+            if styled is None:
+                data = hidden_names(history) if self.hide_export_names.isChecked() else history
+                styled = image_sections(*key, None, data, theme, comparison=comparison)
+                if cache is not None:
+                    cache[theme] = styled
+            sections = {name: styled[name] for name in sections}
+        return sections, theme, background
+
+    def edit_png_appearance(self, key, sections, archived, history, comparison):
+        def preview(scope, styles):
+            sample = {scope: sections[scope]} if scope in sections else dict(list(sections.items())[:2])
+            chosen, theme, background = self.styled_export(key, sample, history, comparison, styles, scope)
+            return render_rewind_image(*key, chosen.values(), archived, width=480, scale=1,
+                                       theme=theme, background_image=background)
+
+        dialog = PngAppearanceDialog(self, self.config.get("png_styles"),
+                                     [(name, section[0]) for name, section in sections.items()],
+                                     THEMES[self.theme], preview)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            try:
+                self.write_config(dict(self.config, png_styles=dialog.styles))
+            except OSError as error:
+                QMessageBox.warning(self, "Could not save PNG appearance", str(error))
+
     def export_rewind(self, key, sections, archived="", *, suffix="", separate=False, history=None, comparison=None):
-        if self.hide_export_names.isChecked() and history:
-            safe = image_sections(*key, None, hidden_names(history), THEMES[self.theme], comparison=comparison)
-            sections = {name: safe[name] for name in sections}
-            archived = ""
+        styles = read_styles(self.config.get("png_styles"))
         basename = f"VRC-Rewind-{key[0].lower()}-{key[1]}"
         try:
             if separate:
                 folder = QFileDialog.getExistingDirectory(self, "Choose a folder for rewind sections")
                 if folder:
+                    cache = {}
                     for name, section in sections.items():
                         path = Path(folder) / f"{basename}-{name}.png"
                         if path.exists() and QMessageBox.question(self, "Replace image", f"Replace {path.name}?") != QMessageBox.StandardButton.Yes:
                             continue
-                        save_rewind_image(path, *key, [section], theme=THEMES[self.theme])
+                        styled, theme, background = self.styled_export(
+                            key, {name: section}, history, comparison, styles, name, cache
+                        )
+                        save_rewind_image(path, *key, styled.values(), theme=theme, background_image=background)
             else:
                 filename = f"{basename}-{suffix}.png" if suffix else f"{basename}.png"
                 selected, _ = QFileDialog.getSaveFileName(self, "Save rewind image", filename, "PNG image (*.png)")
@@ -1452,7 +1485,8 @@ class App(QMainWindow):
                     path = Path(selected)
                     if path.suffix.lower() != ".png":
                         path = path.with_suffix(".png")
-                    save_rewind_image(path, *key, sections.values(), archived, theme=THEMES[self.theme])
+                    styled, theme, background = self.styled_export(key, sections, history, comparison, styles, suffix or "full")
+                    save_rewind_image(path, *key, styled.values(), archived, theme=theme, background_image=background)
         except OSError as error:
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
