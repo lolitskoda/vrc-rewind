@@ -1,11 +1,11 @@
 {
   "assets": [
     {
-      "browser_download_url": "https://github.com/lolitskoda/vrc-rewind/releases/download/v1.2.0/VRCRewind-Setup.exe",
+      "digest": "sha256:f1897acb000c63cd3cb0db78c0acbf1ca6990c44467eb8cd07bda59d52912783",
+      "browser_download_url": "https://github.com/lolitskoda/vrc-rewind/releases/download/v1.2.1/VRCRewind-Setup.exe",
       "name": "VRCRewind-Setup.exe",
-      "size": 47377251,
-      "digest": "sha256:ff66a81c95fa21dd6d11beff0d29dd3346519d918ab018df33a5365ad8569e91"
+      "size": 47377262
     }
   ],
-  "tag_name": "v1.2.0"
+  "tag_name": "v1.2.1"
 }
