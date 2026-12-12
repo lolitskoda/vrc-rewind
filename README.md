@@ -31,7 +31,9 @@ Weekly, Monthly, and Yearly use the same responsive card layout. Use the section
 
 Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves event records in its local activity database. Matching events from different sources within five seconds are treated as one observation when the IDs or names match and any known instance IDs agree. Other sessions and source-only events remain available. A match can fill in a missing world or player name. Older summaries remain available where the original event history cannot be reimported.
 
-People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Mute and unmute counts use VRChat logs. Download bytes reflect reported completed transfers, and historical files may lack those entries.
+Rewinds show cards with recorded data. The World time and Videos cards use visit durations and video plays from the companion history when available. People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Mute and unmute counts use VRChat logs. Download bytes reflect reported completed transfers.
+
+VRCX has been verified with a real database. Other companion sources are marked **Not tested** in Settings until they can be checked against real databases.
 
 | Companion | Default file or import |
 | --- | --- |
@@ -69,7 +71,7 @@ Rewind uses the file to exchange activity while keeping a separate local databas
 
 Rewind stores activity, settings, and reports in `%LOCALAPPDATA%\VRCRewind`. Activity stays on your computer unless you enable sync. GitHub receives requests to check for and download updates. Your logs, databases, and reports stay out of those requests.
 
-With automatic updates enabled, Rewind checks at launch and every six hours, then verifies Windows Setup against the published SHA-256 checksum. If the update feed is unavailable, Rewind checks GitHub Releases directly. Per-user updates wait for the app and launcher to exit before installing. If the background installer fails, Rewind opens normal Windows Setup. All-users updates ask you to open Setup and approve the update as an administrator. You can turn automatic updates off in **Settings**.
+Rewind checks at launch and every 10 minutes while running. **Outdated** appears below the version when an update is available. Click the version to jump to the update controls. With automatic installs enabled, Rewind can attempt a per-user install once per local calendar day. Manual installs are available anytime. Setup is verified against the published SHA-256 checksum. If a background install fails, Rewind opens normal Windows Setup. All-users updates require administrator approval.
 
 For a manual install, right-click the Rewind tray icon and choose **Quit** before running Setup. Closing the dashboard leaves Rewind running and can prevent Windows from replacing the executable. The latest automatic installer log is at `%LOCALAPPDATA%\VRCRewind\setup\last-install.log`.
 

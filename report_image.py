@@ -35,13 +35,16 @@ def ranked_table(rows, heading, count_label):
     return f'<table width="100%"><tr><th>{heading}</th><th>{count_label}</th></tr>{body}</table>'
 
 
-def avatar_time_table(rows, heading):
+def duration_table(rows, heading, duration_heading):
     cells = []
     for name, milliseconds in rows:
-        hours, minutes = divmod(milliseconds // 60000, 60)
-        duration = f"{hours:,}h {minutes:02d}m" if hours else f"{minutes}m" if minutes else "<1m"
-        cells.append(f"<tr><td>{escape(name)}</td><td>{escape(duration)}</td></tr>")
-    return f'<table width="100%"><tr><th>{heading}</th><th>Time worn</th></tr>{"".join(cells)}</table>'
+        cells.append(f"<tr><td>{escape(name)}</td><td>{escape(format_duration(milliseconds))}</td></tr>")
+    return f'<table width="100%"><tr><th>{heading}</th><th>{duration_heading}</th></tr>{"".join(cells)}</table>'
+
+
+def format_duration(milliseconds):
+    hours, minutes = divmod(milliseconds // 60000, 60)
+    return f"{hours:,}h {minutes:02d}m" if hours else f"{minutes}m" if minutes else "<1m"
 
 
 def activity_chart(bins):
@@ -83,6 +86,12 @@ def combined_sections(period, stamp, summary):
         highlights.append(("Most visited world", summary["worlds"][0][0]))
     if people:
         highlights.append(("Most-seen person", people[0][0]))
+    videos = summary.get("videos", ())
+    world_time = summary.get("world_time", ())
+    if videos:
+        highlights.append(("Most played video", videos[0][0]))
+    if world_time:
+        highlights.append(("Most time spent in a world", world_time[0][0]))
     wear = summary.get("avatar_wear", ())
     lifetime = summary.get("avatar_lifetime", ())
     if wear:
@@ -92,30 +101,40 @@ def combined_sections(period, stamp, summary):
     elif lifetime:
         highlights.append(("Most-worn avatar in lifetime history", lifetime[0][0]))
     highlights_html = "".join(f"<p><b>{escape(label)}</b><br>{escape(name)}</p>" for label, name in highlights)
-    sections = {"highlights": ("Highlights", (), highlights_html)}
+    sections = {"highlights": ("Highlights", (), highlights_html)} if highlights else {}
     bins = activity_bins(period, date.fromisoformat(stamp), calendar)
     busiest_bins = sorted(((day, count) for day, count in bins if count), key=lambda row: (-row[1], row[0]))[:7]
     activity = {key: value for key, value in counts.items()
                 if key not in {"Mutes", "Unmutes", "Avatar switches", "Avatar downloads", "World downloads"}}
     interval = "day" if period != "Yearly" else "week"
-    sections["activity"] = ("Activity", activity.items(), activity_chart(bins) + (
-        ranked_table(busiest_bins, f"Busiest {interval}s", "Events") if busiest_bins else ""
-    ))
+    if activity or busiest_bins:
+        sections["activity"] = ("Activity", activity.items(), activity_chart(bins) + (
+            ranked_table(busiest_bins, f"Busiest {interval}s", "Events") if busiest_bins else ""
+        ))
     if summary["worlds"]:
         sections["worlds"] = ("Top worlds", (), world_table(summary["worlds"]))
-    sections["people"] = ("People", (), ranked_table(people, "Most seen", "Encounters") if people
-                          else "<p>No named player encounters were recorded.</p>")
+    if summary.get("world_time_total"):
+        total = escape(format_duration(summary["world_time_total"]))
+        sections["world-time"] = ("Time in worlds", (), f"<p><b>{total}</b> recorded in worlds</p>"
+                                  + duration_table(world_time, "World", "Time spent"))
+    if people:
+        sections["people"] = ("People", (), ranked_table(people, "Most seen", "Encounters"))
+    if videos or counts.get("Video events"):
+        video_table = ranked_table(videos, "Most played", "Plays") if videos else ""
+        sections["videos"] = ("Videos", [("Video plays", counts.get("Video events", 0))], video_table)
     own = summary["own_avatars"]
-    avatar_table = avatar_time_table(wear, "This period") if wear else ""
+    avatar_table = duration_table(wear, "This period", "Time worn") if wear else ""
     if lifetime:
-        avatar_table += avatar_time_table(lifetime, "Lifetime history")
+        avatar_table += duration_table(lifetime, "Lifetime history", "Time worn")
     if own:
         avatar_table += ranked_table(own, "Your avatar", "Recorded switches")
     if avatars:
         avatar_table += ranked_table(avatars, "Avatar seen", "Switches")
-    sections["avatars"] = ("Avatars", (), avatar_table or "<p>No avatar switches were recorded.</p>")
+    if avatar_table:
+        sections["avatars"] = ("Avatars", (), avatar_table)
     voice = [(kind, counts[kind]) for kind in ("Mutes", "Unmutes") if kind in counts]
-    sections["voice"] = ("Voice", voice, "" if voice else "<p>No explicit mute or unmute events were recorded.</p>")
+    if voice:
+        sections["voice"] = ("Voice", voice, "")
     sizes = summary["downloads"]
     download_table = "".join(
         f"<p><b>{label}</b><br>{sizes[kind]:,} bytes ({sizes[kind] / (1024 * 1024):,.2f} MiB)</p>"
@@ -123,8 +142,7 @@ def combined_sections(period, stamp, summary):
     )
     if sizes:
         download_table += f"<p><b>Total recorded</b><br>{sum(sizes.values()):,} bytes</p>"
-    sections["downloads"] = ("Downloads", (), download_table
-                             or "<p>No completed avatar or world downloads with byte totals were recorded.</p>")
+        sections["downloads"] = ("Downloads", (), download_table)
     return sections
 
 

@@ -239,14 +239,15 @@ def read_events(key, path):
                      column("display_name", "user_name", "video_name"))
             instance = column("location", "instance_id") if world else "NULL"
             payload = column("payload_json", "data")
+            duration = column("time") if world and key in AVATAR_SOURCES else "NULL"
             where = ""
             if spec.event_types:
                 where = f"WHERE {event_type} IN (" + ",".join("?" for _ in spec.event_types) + ")"
             elif key == "nexus" and spec.table == "presence":
                 # Nexus also has the underlying player join events.
                 continue
-            for at, entity, name, location, raw_kind, data in db.execute(
-                f"SELECT {stamp}, {identity}, {label}, {instance}, {event_type}, {payload} FROM {spec.table} {where}",
+            for at, entity, name, location, raw_kind, data, elapsed in db.execute(
+                f"SELECT {stamp}, {identity}, {label}, {instance}, {event_type}, {payload}, {duration} FROM {spec.table} {where}",
                 spec.event_types,
             ):
                 if not at or not 2 <= int(at[:4]) <= 9998:
@@ -282,7 +283,8 @@ def read_events(key, path):
                         entity = entity or world_id
                         location = tail
                     location = location.split("~", 1)[0]
-                records.append((at, kind, entity, name, location, 1))
+                amount = int(elapsed) if isinstance(elapsed, (int, float)) and 1 < elapsed < 2**53 else 1
+                records.append((at, kind, entity, name, location, amount))
     if not matched:
         raise ValueError("No supported activity tables were found.")
     return records
@@ -303,9 +305,12 @@ def distinct_events(rows):
             while bucket and (time - bucket[0][0]).total_seconds() > 5:
                 bucket.popleft()
             for _, event in bucket:
-                exact_record = time == event["time"] and identity and identity == event["identity"] and context == event["context"]
+                exact_record = (time == event["time"] and context == event["context"] and
+                                ((identity and identity == event["identity"]) or
+                                 (not identity and not event["identity"] and name)))
                 if ((time - event["time"]).total_seconds() <= 5
-                        and (source not in event["sources"] or exact_record) and amount == event["amount"]
+                        and (source not in event["sources"] or exact_record)
+                        and (not kind.endswith("-download") or amount == event["amount"])
                         and (not identity or not event["identity"] or identity == event["identity"])
                         and (not context or not event["context"] or context.casefold() == event["context"].casefold())):
                     candidates[id(event)] = event
@@ -313,6 +318,7 @@ def distinct_events(rows):
             event = min(candidates.values(), key=lambda item: abs((time - item["time"]).total_seconds()))
             event["identity"] = event["identity"] or identity
             event["context"] = event["context"] or context
+            event["amount"] = max(event["amount"], amount)
             if name and not event["named"]:
                 event["label"] = label
                 event["named"] = True
@@ -342,6 +348,8 @@ def combined_history(db, live_events, own_display_name=""):
         worlds |= Counter(dict(value["worlds"]))
     actual = {}
     extras = defaultdict(lambda: (Counter(), Counter(), Counter(), Counter()))
+    world_time = defaultdict(Counter)
+    videos = defaultdict(Counter)
     self_names = {label.strip().casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
     if own_display_name.strip():
         self_names.add(own_display_name.strip().casefold())
@@ -365,6 +373,8 @@ def combined_history(db, live_events, own_display_name=""):
         counts[metrics.get(kind, kind)] += 1
         if kind == "visit" and label:
             worlds[label] += 1
+            if event["amount"] > 1:
+                world_time[day][label] += event["amount"]
         elif kind == "joined" and label:
             people[label] += 1
         elif kind == "avatar-switch" and label:
@@ -373,10 +383,14 @@ def combined_history(db, live_events, own_display_name=""):
                 own_avatars[label] += 1
         elif kind in {"avatar-download", "world-download"}:
             downloads[kind] += event["amount"]
+        elif kind == "Video events" and event["named"]:
+            videos[day][label] += 1
     for day, (counts, worlds) in actual.items():
         legacy_counts, legacy_worlds = days.setdefault(day, (Counter(), Counter()))
         days[day] = legacy_counts | counts, legacy_worlds | worlds
     periods = {}
+    period_world_time = defaultdict(Counter)
+    period_videos = defaultdict(Counter)
     for day, (counts, worlds) in days.items():
         counts["World visits"] = max(counts.get("World visits", 0), worlds.total())
         for key in recap_periods(date.fromisoformat(day)):
@@ -388,6 +402,8 @@ def combined_history(db, live_events, own_display_name=""):
             for target, values in zip((people, avatars, own_avatars, downloads), extras[day]):
                 target.update(values)
             details[day] = dict(counts)
+            period_world_time[key].update(world_time[day])
+            period_videos[key].update(videos[day])
     lifetime, worn = avatar_rankings(db, self_ids)
     result = {
         key: {"combined": {"counts": {**counts, "Active days": len(calendar)},
@@ -406,4 +422,7 @@ def combined_history(db, live_events, own_display_name=""):
         summary = result[key]
         summary["combined"]["avatar_lifetime"] = lifetime
         summary["combined"]["avatar_wear"] = worn.get(key, [])
+        summary["combined"]["world_time"] = period_world_time[key].most_common(10)
+        summary["combined"]["world_time_total"] = period_world_time[key].total()
+        summary["combined"]["videos"] = period_videos[key].most_common(10)
     return result

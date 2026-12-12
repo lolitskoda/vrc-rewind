@@ -8,6 +8,7 @@ import unittest
 from base64 import b64encode
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -69,6 +70,38 @@ class ScheduleTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
+    def test_poll_checks_every_ten_minutes_and_auto_install_runs_once_per_day(self):
+        dispatch = unittest.mock.Mock()
+        window = SimpleNamespace(checking=False, setup_downloading=False, config={"updates": True}, dispatch=dispatch)
+        release = {"tag_name": "v99.0.0"}
+        run_inline = lambda *, target, daemon: SimpleNamespace(start=target)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(app, "DATA", Path(folder)),
+            patch.object(app.sys, "frozen", True, create=True),
+            patch.object(app, "machine_install", return_value=False),
+            patch.object(app, "installation_paths", return_value=[Path(app.sys.executable)]),
+            patch.object(app, "release_manifest", return_value=release) as fetch,
+            patch.object(app, "stage_setup", return_value=Path("verified.exe")) as stage,
+            patch.object(app.threading, "Thread", side_effect=run_inline),
+        ):
+            app.App.check_updates(window, False)
+            window.checking = False
+            app.App.check_updates(window, False)
+            self.assertEqual(fetch.call_count, 2)
+            stage.assert_called_once()
+            dispatch.emit.assert_any_call("update", "v99.0.0")
+            dispatch.emit.assert_any_call("setup-update", ("v99.0.0", release, False, False))
+            window.checking = False
+            app.App.check_updates(window, True)
+            self.assertEqual(stage.call_count, 2)
+        with patch.object(app.QTimer, "singleShot") as schedule:
+            check = unittest.mock.Mock()
+            window = SimpleNamespace(check_updates=check, periodic_update=object())
+            app.App.periodic_update(window)
+            check.assert_called_once_with(False)
+            schedule.assert_called_once_with(600000, window.periodic_update)
+
     def manifest(self, name="VRCRewind-Setup.exe", content=b"fixture"):
         tag = app.VERSION_TAG
         return {"tag_name": tag, "assets": [{

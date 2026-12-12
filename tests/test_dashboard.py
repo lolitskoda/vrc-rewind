@@ -143,7 +143,7 @@ class DashboardTests(unittest.TestCase):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
                         self.assertNotEqual(image, full)
-                    self.assertEqual(set(sections), {"highlights", "activity", "worlds", "people", "avatars", "voice", "downloads"})
+                    self.assertEqual(set(sections), {"highlights", "activity", "worlds"})
                     counts = [("World visits", 823), ("Player events", 7559), ("Video events", 2119)]
                     cards = [("Activity", counts, ""), ("Top worlds", (), "")]
                     narrow = app.render_rewind_image(*key, cards, scale=1, width=480)
@@ -153,6 +153,10 @@ class DashboardTests(unittest.TestCase):
                     window.surprise_day()
                     self.assertEqual(window.explore.currentData(), "activity")
                     self.assertIn(window.explore_day.currentData(), window.history[key]["combined"]["days"])
+                    window.handle_message("update", "v99.0.0")
+                    self.assertFalse(window.version_status.isHidden())
+                    window.version_button.click()
+                    self.assertEqual(window.pages.currentIndex(), 2)
                     self.assertEqual(database.read_bytes(), original)
                 finally:
                     window.quit()

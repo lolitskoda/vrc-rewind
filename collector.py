@@ -106,6 +106,9 @@ def open_store(path):
         if not db.execute("SELECT 1 FROM sync_state WHERE name='avatar_history_v1'").fetchone():
             db.execute("DELETE FROM history_imports WHERE source IN ('vrcx','vrcx0','vrcs')")
             db.execute("INSERT INTO sync_state VALUES ('avatar_history_v1', '1')")
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='visit_duration_v1'").fetchone():
+            db.execute("DELETE FROM history_imports WHERE source IN ('vrcx','vrcx0','vrcs')")
+            db.execute("INSERT INTO sync_state VALUES ('visit_duration_v1', '1')")
         if not db.execute("SELECT 1 FROM sync_state WHERE name='backfilled'").fetchone():
             rows = db.execute("SELECT file, offset, stamp, kind, key, label FROM events")
             for file, offset, stamp, kind, key, label in rows:

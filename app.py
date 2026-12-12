@@ -38,7 +38,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 1, 2)
+VERSION = (1, 2, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -47,6 +47,7 @@ VERSION_TAG = "v" + ".".join(map(str, VERSION))
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
 REPORTS = DATA / "rewinds"
+UPDATE_CHECK_INTERVAL = 10 * 60 * 1000
 STARTUP = r"Software\Microsoft\Windows\CurrentVersion\Run"
 SETUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCRewind.lolitskoda_is1"
 APP_CHANNEL = "VRCRewind-" + hashlib.sha256(os.path.normcase(str(DATA)).encode()).hexdigest()[:24]
@@ -199,6 +200,19 @@ def stage_setup(manifest, tag):
     return stage_download(manifest, tag, "VRCRewind-Setup.exe", directory, ".exe")
 
 
+def claim_daily_update(marker, today):
+    try:
+        if marker.is_file() and marker.read_text(encoding="ascii").strip() >= today.isoformat():
+            return False
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(today.isoformat(), encoding="ascii")
+        temporary.replace(marker)
+        return True
+    except (OSError, UnicodeError):
+        logging.warning("Could not save the daily update schedule.", exc_info=True)
+        return False
+
+
 def icon_image():
     image = QImage(64, 64, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
@@ -349,6 +363,7 @@ class App(QMainWindow):
         self.setup_prompted = False
         self.setup_downloading = False
         self.setup_update = None
+        self.available_version = ""
         self.period = "Weekly"
         self.rewind_selections = {}
         self.preview_data = None
@@ -398,8 +413,8 @@ class App(QMainWindow):
         self.worker_thread.start()
         self.sync = LanSync(DATA / "activity.sqlite3", lambda status: self.dispatch.emit("lan-status", status))
         self.sync.configure(self.config.get("lan", {}))
-        if "--skip-update" not in sys.argv and "--smoke-test" not in sys.argv:
-            QTimer.singleShot(1800, self.periodic_update)
+        if "--smoke-test" not in sys.argv:
+            QTimer.singleShot(UPDATE_CHECK_INTERVAL if "--skip-update" in sys.argv else 1800, self.periodic_update)
         if "--smoke-test" not in sys.argv and getattr(sys, "frozen", False):
             QTimer.singleShot(900, self.offer_setup)
 
@@ -416,7 +431,12 @@ class App(QMainWindow):
         navigation = QVBoxLayout(rail)
         navigation.setContentsMargins(13, 25, 13, 18)
         navigation.addWidget(label("VRC Rewind", "brand"))
-        navigation.addWidget(label(VERSION_TAG, "muted"))
+        self.version_button = button(VERSION_TAG, self.focus_update_settings)
+        self.version_button.setToolTip("Open update settings")
+        navigation.addWidget(self.version_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.version_status = label("Outdated", "muted")
+        self.version_status.setVisible(bool(self.available_version))
+        navigation.addWidget(self.version_status)
         navigation.addSpacing(22)
         self.navigation = []
         nav_group = QButtonGroup(self)
@@ -560,6 +580,10 @@ class App(QMainWindow):
             name = label(source.name, "muted")
             name.setMinimumWidth(151)
             row.addWidget(name)
+            if key != "vrcx":
+                note = label("Not tested", "muted")
+                note.setToolTip("This companion has not been verified with a real database.")
+                row.addWidget(note)
             field = QLineEdit(str(active[key]) if active.get(key) else "")
             field.setPlaceholderText(source.filename if key != "nexus" else "Decrypted SQLite export")
             self.history_fields[key] = field
@@ -573,7 +597,7 @@ class App(QMainWindow):
         behavior = panel(content, "Startup and updates")
         self.startup = QCheckBox("Start in the tray when I sign in to Windows")
         self.startup.setChecked(self.config.get("startup", True))
-        self.updates = QCheckBox("Automatically install updates from GitHub")
+        self.updates = QCheckBox("Automatically install updates once a day")
         self.updates.setChecked(self.config.get("updates", True))
         behavior.addWidget(self.startup)
         behavior.addWidget(self.updates)
@@ -586,7 +610,8 @@ class App(QMainWindow):
         appearance.addWidget(self.theme_choice)
         actions = QHBoxLayout()
         actions.addWidget(button("Save settings", self.save, "accent"))
-        actions.addWidget(button("Check for updates", lambda: self.check_updates(True)))
+        self.check_update_button = button("Check for updates", lambda: self.check_updates(True))
+        actions.addWidget(self.check_update_button)
         self.update_label = button("GitHub releases", self.open_update)
         actions.addWidget(self.update_label)
         if getattr(sys, "frozen", False) and not installed_executable():
@@ -595,6 +620,12 @@ class App(QMainWindow):
         content.addLayout(actions)
         content.addStretch()
         self.pages.addWidget(scroll_view(view))
+
+    def focus_update_settings(self):
+        self.show_page(2)
+        target = self.update_label if self.setup_update else self.check_update_button
+        self.pages.widget(2).ensureWidgetVisible(target)
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def select_theme(self, *_):
         selected = theme_key(self.theme_choice.currentData())
@@ -801,6 +832,9 @@ class App(QMainWindow):
     def open_update(self):
         if self.setup_update:
             tag, release, all_users = self.setup_update
+            if not all_users and Path(sys.executable) in installation_paths(winreg.HKEY_CURRENT_USER):
+                self.check_updates(True)
+                return
             prompt = f"{tag} is ready. Continue to Windows Setup?"
             if all_users:
                 prompt = f"{tag} is ready. Updating for all users requires administrator approval. Continue to Windows Setup?"
@@ -1147,7 +1181,7 @@ class App(QMainWindow):
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
     def handle_message(self, action, value):
-        if not self.ui_ready and action in {"data", "status", "lan-status", "update"}:
+        if not self.ui_ready and action in {"data", "status", "lan-status"}:
             self.pending_view.pop(action, None)
             self.pending_view[action] = action, value
             return
@@ -1175,8 +1209,12 @@ class App(QMainWindow):
         elif action == "lan-status":
             self.lan_status.setText(value)
         elif action == "update":
+            self.available_version = value
             self.tray.setToolTip(f"VRC Rewind — {value} available")
-            self.update_label.setText(f"Download {value} on GitHub")
+            if self.ui_ready:
+                self.version_status.show()
+                if not self.setup_update:
+                    self.update_label.setText(f"Download {value} on GitHub")
         elif action == "setup-update":
             tag, manifest, manual, all_users = value
             already_available = self.setup_update and self.setup_update[0] == tag
@@ -1212,14 +1250,14 @@ class App(QMainWindow):
 
 
     def periodic_update(self):
-        if self.config.get("updates", True):
-            self.check_updates(False)
-        QTimer.singleShot(6 * 60 * 60 * 1000, self.periodic_update)
+        self.check_updates(False)
+        QTimer.singleShot(UPDATE_CHECK_INTERVAL, self.periodic_update)
 
     def check_updates(self, manual):
         if self.checking or self.setup_downloading:
             return
         self.checking = True
+        auto_enabled = bool(self.config) and self.config.get("updates", True)
 
         def check():
             try:
@@ -1228,12 +1266,13 @@ class App(QMainWindow):
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
                 if version > VERSION:
-                    if not getattr(sys, "frozen", False):
-                        self.dispatch.emit("update", tag)
-                    else:
+                    self.dispatch.emit("update", tag)
+                    if getattr(sys, "frozen", False):
                         all_users = machine_install()
                         registered_for_user = Path(sys.executable) in installation_paths(winreg.HKEY_CURRENT_USER)
-                        if registered_for_user and not all_users:
+                        auto_install = (not manual and auto_enabled and registered_for_user and not all_users
+                                        and claim_daily_update(DATA / "last-auto-update", date.today()))
+                        if registered_for_user and not all_users and (manual or auto_install):
                             staged = stage_setup(release, tag)
                             self.dispatch.emit("install", (tag, staged, manual))
                         else:
