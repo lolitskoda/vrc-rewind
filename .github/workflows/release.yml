@@ -11,6 +11,7 @@ concurrency:
 env:
   BRIDGE_TAG: v1.6.1
   BRIDGE_DISPLAY: v1.1.5.15
+  FIRST_OPTIMIZATION_TAG: v1.2.0.0
 
 permissions:
   contents: write
@@ -173,4 +174,28 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           Publish-Manifest 'refs/heads/version-updates' 'dist/rewind-update.json' $env:RELEASE_TAG
+          $optimizationRef = 'refs/heads/optimization-updates'
+          if ($env:RELEASE_TAG -match '^v\d+\.\d+\.0\.0$') {
+            Publish-Manifest $optimizationRef 'dist/rewind-update.json' $env:RELEASE_TAG
+          } else {
+            $optimizationFeed = git ls-remote origin $optimizationRef
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if (!$optimizationFeed) {
+              $seed = $env:FIRST_OPTIMIZATION_TAG
+              New-Item -ItemType Directory -Path dist/optimization -Force | Out-Null
+              gh release download "$seed" --pattern $name --dir dist/optimization --clobber
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $file = Get-Item "dist/optimization/$name"
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+              $optimizedAsset = @{
+                name = $name
+                size = $file.Length
+                digest = "sha256:$hash"
+                browser_download_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$seed/$name"
+              }
+              @{tag_name = $seed; assets = @($optimizedAsset)} |
+                ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 dist/optimization/rewind-update.json
+              Publish-Manifest $optimizationRef 'dist/optimization/rewind-update.json' $seed
+            }
+          }
           Publish-Manifest 'refs/heads/release-updates' 'dist/legacy/rewind-update.json' $env:BRIDGE_TAG

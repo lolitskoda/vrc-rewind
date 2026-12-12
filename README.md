@@ -83,6 +83,8 @@ A synthetic database measurement projected about **2.3 GiB** for ten years at 1,
 
 Rewind checks at launch and every 10 minutes while running. **Outdated** appears below the version when an update is available. Click the version to jump to the update controls. With automatic installs enabled, Rewind can attempt a per-user install once per local calendar day. Manual installs are available anytime. Setup is verified against the published SHA-256 checksum. If a background install fails, Rewind opens normal Windows Setup. All-users updates require administrator approval.
 
+Under **Settings → Update releases**, choose **All updates** for feature, fix, and optimization releases, or **Optimization releases only** to receive builds such as `1.2.0.0`. Optimization builds can bundle features and fixes from the releases you skipped. Switching channels keeps your installed version until a newer eligible build is available. Save settings to apply the selection.
+
 For a manual install, right-click the Rewind tray icon and choose **Quit** before running Setup. Closing the dashboard leaves Rewind running and can prevent Windows from replacing the executable. The latest automatic installer log is at `%LOCALAPPDATA%\VRCRewind\setup\last-install.log`.
 
 If Rewind is running from an older portable copy with no registered installation, it offers to migrate you to Windows Setup. **Keep portable** dismisses the prompt. **Windows Setup** in Settings lets you install later.
@@ -96,6 +98,8 @@ Visible versions use **big revision · optimization revision · feature revision
 The initial four-part version is **1.1.5.14**. The fix count is seeded from 14 distinct corrections shipped since 1.0.0, including six update, installer, and sync corrections; three rewind discovery and saved-report fixes; and five event deduplication, layout, people ranking, avatar import, and download parsing fixes.
 
 For a release, update `VERSION` in `app.py` and push to `main`. GitHub release tags, titles, and Setup use the same four-part version. The workflow publishes the checksum manifest on the `version-updates` branch.
+
+Only releases ending in `.0.0` advance the `optimization-updates` feed.
 
 GitHub's **Latest** badge and the legacy `release-updates` feed point permanently to **v1.6.1**. It installs the same app as **v1.1.5.15**, which can discover four-part releases. This gives older clients a one-time stepping stone, including copies already on v1.6.0. v0.1.0 and v0.2.0 still need a one-time Setup run because they can only show update notices.
 

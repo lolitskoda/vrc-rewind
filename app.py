@@ -39,10 +39,11 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 0, 0)
+VERSION = (1, 2, 1, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
+OPTIMIZATION_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/optimization-updates/rewind-update.json"
 RELEASE_API = f"https://api.github.com/repos/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
 RELEASE_LIST = f"{RELEASE_API}?per_page=20"
@@ -142,11 +143,13 @@ def release_version(tag):
     return ()
 
 
-def validate_manifest(manifest, tag):
+def validate_manifest(manifest, tag, channel):
     if not isinstance(manifest, dict):
         raise ValueError("The release manifest must contain an object.")
     published_tag = manifest.get("tag_name", "")
-    if not release_version(published_tag) or (tag and published_tag != tag):
+    version = release_version(published_tag)
+    if (not version or (tag and published_tag != tag)
+            or (not tag and channel == "optimized" and version[2:] != (0, 0))):
         raise ValueError("The release manifest has an unexpected version.")
     assets = manifest.get("assets")
     if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
@@ -155,32 +158,37 @@ def validate_manifest(manifest, tag):
     return manifest
 
 
-def read_manifest(url, tag):
+def read_manifest(url, tag, channel="all"):
     result = read_release_json(url)
     if url != RELEASE_LIST:
-        return validate_manifest(result, tag)
+        return validate_manifest(result, tag, channel)
     if not isinstance(result, list):
         raise ValueError("GitHub did not return a release list.")
     releases = [entry for entry in result if isinstance(entry, dict)
                 and not entry.get("draft") and not entry.get("prerelease")]
     for entry in sorted(releases, key=lambda item: release_version(item.get("tag_name")), reverse=True):
         try:
-            return validate_manifest(entry, tag)
+            return validate_manifest(entry, tag, channel)
         except ValueError:
             continue
     raise ValueError("No supported release was found.")
 
 
-def release_manifest(tag=None, fresh=False):
+def release_manifest(tag=None, fresh=False, channel="all"):
     api = f"{RELEASE_API}/tags/{tag}" if tag else RELEASE_LIST
-    urls = (api, UPDATE_MANIFEST) if fresh else (UPDATE_MANIFEST, api)
+    feed = OPTIMIZATION_MANIFEST if channel == "optimized" and not tag else UPDATE_MANIFEST
+    urls = (api, feed) if fresh else (feed, api)
     failures = []
     for url in urls:
         try:
-            return read_manifest(url, tag)
+            return read_manifest(url, tag, channel)
         except (OSError, ValueError) as error:
             failures.append(error)
     raise failures[-1] from failures[0]
+
+
+def update_channel(config):
+    return "optimized" if config.get("update_channel") == "optimized" else "all"
 
 
 def asset_details(release, tag, name):
@@ -390,6 +398,7 @@ class App(QMainWindow):
                 self.generated.add((period.title(), stamp))
         self.scheduled = frozenset()
         self.checking = False
+        self.check_channel_after_update = False
         self.setup_prompted = False
         self.setup_downloading = False
         self.setup_update = None
@@ -656,6 +665,15 @@ class App(QMainWindow):
         self.updates.setChecked(self.config.get("updates", True))
         behavior.addWidget(self.startup)
         behavior.addWidget(self.updates)
+        behavior.addWidget(label("Update releases", "muted"))
+        self.update_channel_choice = QComboBox()
+        self.update_channel_choice.addItem("All updates", "all")
+        self.update_channel_choice.addItem("Optimization releases only", "optimized")
+        self.update_channel_choice.setCurrentIndex(self.update_channel_choice.findData(update_channel(self.config)))
+        behavior.addWidget(self.update_channel_choice)
+        update_hint = label("Optimization-only receives the next optimization build, including the changes it bundles.", "muted")
+        update_hint.setWordWrap(True)
+        behavior.addWidget(update_hint)
         appearance = panel(content, "Appearance")
         self.theme_choice = QComboBox()
         for key, theme in THEMES.items():
@@ -1044,8 +1062,10 @@ class App(QMainWindow):
                     return
                 value = str(path)
             databases[key] = value
+        prior_channel = update_channel(self.config)
         config = dict(self.config, logs=str(logs), vrcx=databases["vrcx"], history_sources=databases, startup=self.startup.isChecked(),
-                      updates=self.updates.isChecked(), theme=self.theme, own_display_name=self.own_name.text().strip())
+                      updates=self.updates.isChecked(), update_channel=self.update_channel_choice.currentData(),
+                      theme=self.theme, own_display_name=self.own_name.text().strip())
         try:
             if not os.getenv("VRC_REWIND_DATA"):
                 autostart(config["startup"])
@@ -1054,6 +1074,16 @@ class App(QMainWindow):
             QMessageBox.warning(self, "Could not save settings", str(error))
             return
         self.changed.set()
+        if update_channel(config) != prior_channel:
+            self.setup_update = None
+            self.available_version = ""
+            self.version_status.hide()
+            self.update_label.setText("GitHub releases")
+            self.tray.setToolTip("VRC Rewind")
+            if self.checking:
+                self.check_channel_after_update = True
+            elif "--smoke-test" not in sys.argv:
+                self.check_updates(False, allow_auto=False)
         self.show_page(0)
 
     def write_config(self, config):
@@ -1375,6 +1405,8 @@ class App(QMainWindow):
             if self.cloud_folder == folder:
                 self.cloud_status.setText(message)
         elif action == "update":
+            if update_channel(self.config) == "optimized" and release_version(value)[2:] != (0, 0):
+                return
             self.available_version = value
             self.tray.setToolTip(f"VRC Rewind — {value} available")
             if self.ui_ready:
@@ -1383,6 +1415,8 @@ class App(QMainWindow):
                     self.update_label.setText(f"Download {value} on GitHub")
         elif action == "setup-update":
             tag, manifest, manual, all_users = value
+            if update_channel(self.config) == "optimized" and release_version(tag)[2:] != (0, 0):
+                return
             already_available = self.setup_update and self.setup_update[0] == tag
             self.setup_update = tag, manifest, all_users
             if self.ui_ready:
@@ -1413,21 +1447,27 @@ class App(QMainWindow):
             self.install(*value)
         elif action == "update-done":
             self.checking = False
+            if self.check_channel_after_update:
+                self.check_channel_after_update = False
+                self.check_updates(False, allow_auto=False)
 
 
     def periodic_update(self):
         self.check_updates(False)
         QTimer.singleShot(UPDATE_CHECK_INTERVAL, self.periodic_update)
 
-    def check_updates(self, manual):
+    def check_updates(self, manual, *, allow_auto=True):
         if self.checking or self.setup_downloading:
             return
         self.checking = True
-        auto_enabled = bool(self.config) and self.config.get("updates", True)
+        auto_enabled = allow_auto and bool(self.config) and self.config.get("updates", True)
+        channel = update_channel(self.config)
 
         def check():
             try:
-                release = release_manifest(fresh=manual)
+                release = release_manifest(fresh=manual, channel=channel)
+                if channel != update_channel(self.config):
+                    return
                 tag = release.get("tag_name", "")
                 version = release_version(tag)
                 if version > VERSION:
@@ -1439,11 +1479,11 @@ class App(QMainWindow):
                                         and claim_daily_update(DATA / "last-auto-update", date.today()))
                         if registered_for_user and not all_users and (manual or auto_install):
                             staged = stage_setup(release, tag)
-                            self.dispatch.emit("install", (tag, staged, manual))
+                            self.dispatch.emit("install", (tag, staged, manual, channel))
                         else:
                             self.dispatch.emit("setup-update", (tag, release, manual, all_users))
                 elif manual:
-                    self.dispatch.emit("notice", "You’re running the latest published version.")
+                    self.dispatch.emit("notice", "No newer version is available for your update selection.")
             except HTTPError as error:
                 logging.warning("GitHub update request returned HTTP %s", error.code)
                 if manual:
@@ -1466,8 +1506,8 @@ class App(QMainWindow):
             return
         self.quit()
 
-    def install(self, tag, staged, manual):
-        if not manual and not self.config.get("updates", True):
+    def install(self, tag, staged, manual, channel=None):
+        if (channel and channel != update_channel(self.config)) or (not manual and not self.config.get("updates", True)):
             staged.unlink(missing_ok=True)
             return
         environment = os.environ.copy()

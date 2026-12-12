@@ -141,6 +141,19 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual([call.args[0].full_url for call in request.call_args_list],
                              [app.UPDATE_MANIFEST, app.RELEASE_LIST])
 
+    def test_optimization_channel_only_accepts_optimization_releases(self):
+        optimized = self.manifest(tag="v1.3.0.0")
+        feature = self.manifest(tag="v1.3.1.0")
+        fix = self.manifest(tag="v1.3.1.1")
+        payload = json.dumps([fix, feature, optimized]).encode()
+        with patch("app.urlopen", side_effect=[io.BytesIO(json.dumps(feature).encode()),
+                                               io.BytesIO(payload)]) as request:
+            self.assertEqual(app.release_manifest(channel="optimized")["tag_name"], "v1.3.0.0")
+            self.assertEqual([call.args[0].full_url for call in request.call_args_list],
+                             [app.OPTIMIZATION_MANIFEST, app.RELEASE_LIST])
+        with patch("app.urlopen", return_value=io.BytesIO(payload)):
+            self.assertEqual(app.release_manifest(fresh=True)["tag_name"], "v1.3.1.1")
+
     def test_manual_check_falls_back_to_feed_when_github_api_is_rate_limited(self):
         payload = json.dumps(self.manifest()).encode()
         limit = HTTPError(app.RELEASE_LIST, 403, "rate limited", None, None)
