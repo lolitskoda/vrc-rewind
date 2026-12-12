@@ -38,7 +38,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 0)
+VERSION = (1, 2, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -580,7 +580,7 @@ class App(QMainWindow):
             name = label(source.name, "muted")
             name.setMinimumWidth(151)
             row.addWidget(name)
-            if key != "vrcx":
+            if key not in {"vrcx", "vrcx0"}:
                 note = label("Not tested", "muted")
                 note.setToolTip("This companion has not been verified with a real database.")
                 row.addWidget(note)

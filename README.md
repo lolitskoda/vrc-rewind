@@ -33,7 +33,9 @@ Rewind imports companion history on first use and rescans each source weekly. It
 
 Rewinds show cards with recorded data. The World time and Videos cards use visit durations and video plays from the companion history when available. People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Mute and unmute counts use VRChat logs. Download bytes reflect reported completed transfers.
 
-VRCX has been verified with a real database. Other companion sources are marked **Not tested** in Settings until they can be checked against real databases.
+VRCX and VRCX-0 have been verified with real databases. Other companion sources are marked **Not tested** in Settings until they can be checked against real databases.
+
+The Downloads card uses completed VRChat transfer records. Bundle logs that report rounded MB values appear as estimates for avatars, worlds, and accessories.
 
 | Companion | Default file or import |
 | --- | --- |

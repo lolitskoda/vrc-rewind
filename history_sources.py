@@ -355,7 +355,9 @@ def combined_history(db, live_events, own_display_name=""):
         self_names.add(own_display_name.strip().casefold())
     metrics = {"visit": "World visits", "joined": "Player events", "left": "Player events",
                "avatar-switch": "Avatar switches", "muted": "Mutes", "unmuted": "Unmutes",
-               "avatar-download": "Avatar downloads", "world-download": "World downloads"}
+               "avatar-download": "Avatar downloads", "world-download": "World downloads",
+               "avatar-download-estimate": "Avatar downloads", "world-download-estimate": "World downloads",
+               "accessory-download-estimate": "Accessory downloads"}
     stored = list(db.execute("SELECT source, stamp, kind, identity, label, instance, amount FROM rewind_events"))
     observations = stored + list(live_events)
     self_ids = {identity.casefold() for _, _, kind, identity, label, _, _ in observations
@@ -381,7 +383,8 @@ def combined_history(db, live_events, own_display_name=""):
             avatars[label] += 1
             if event["context"].strip().casefold() in self_names:
                 own_avatars[label] += 1
-        elif kind in {"avatar-download", "world-download"}:
+        elif kind in {"avatar-download", "world-download", "avatar-download-estimate",
+                      "world-download-estimate", "accessory-download-estimate"}:
             downloads[kind] += event["amount"]
         elif kind == "Video events" and event["named"]:
             videos[day][label] += 1

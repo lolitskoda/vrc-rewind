@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from collections import Counter, defaultdict
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from recap_schedule import recap_periods
@@ -18,6 +19,13 @@ PERSON = re.compile(r"OnPlayer(Joined|Left) (.+?)(?: \((usr_[\w-]+)\))?$")
 AVATAR = re.compile(r"Switching (.+) to avatar (.+)")
 VOICE = re.compile(r"OnPlayer(Muted|Unmuted) (.+?)(?: \((usr_[\w-]+)\))?$")
 DOWNLOAD = re.compile(r"Downloaded (avatar|world) (.+?) \(([0-9]+) bytes\)", re.IGNORECASE)
+BUNDLE_DOWNLOAD = re.compile(
+    r"^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\s+\w+\s+-\s+"
+    r"\[AssetBundleDownloadManager\] Download for (avatar|world|accessory) "
+    r"(?:\(Worn:[01] Dist:[0-9]+(?:\.[0-9]+)?\) )?"
+    r"\(([0-9]{1,9}(?:\.[0-9]{1,9})?) MB\) started [\d.]+ seconds? and completed [\d.]+ seconds? after queueing\.$",
+    re.IGNORECASE,
+)
 
 
 def parse(line):
@@ -109,6 +117,9 @@ def open_store(path):
         if not db.execute("SELECT 1 FROM sync_state WHERE name='visit_duration_v1'").fetchone():
             db.execute("DELETE FROM history_imports WHERE source IN ('vrcx','vrcx0','vrcs')")
             db.execute("INSERT INTO sync_state VALUES ('visit_duration_v1', '1')")
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='bundle_downloads_v1'").fetchone():
+            db.execute("DELETE FROM progress")
+            db.execute("INSERT INTO sync_state VALUES ('bundle_downloads_v1', '1')")
         if not db.execute("SELECT 1 FROM sync_state WHERE name='backfilled'").fetchone():
             rows = db.execute("SELECT file, offset, stamp, kind, key, label FROM events")
             for file, offset, stamp, kind, key, label in rows:
@@ -192,6 +203,9 @@ class LogCollector:
                             db.execute("INSERT OR IGNORE INTO rewind_visit_context VALUES (?,?,?)",
                                        (stream_id, offset, instance))
                 elif activity := private_activity(text):
+                    if activity[1].endswith("-download-estimate"):
+                        stamp, kind, _, label, context, amount = activity
+                        activity = stamp, kind, f"{stream_id}:{offset}", label, context, amount
                     db.execute("INSERT OR IGNORE INTO rewind_events VALUES (?,?,?,?,?,?,?)",
                                (f"log:{stream_id}", *activity))
                 offset += len(line)
@@ -201,6 +215,16 @@ class LogCollector:
 
 
 def private_activity(line):
+    if bundle := BUNDLE_DOWNLOAD.fullmatch(line.strip()):
+        stamp = bundle[1].replace(".", "-").replace(" ", "T")
+        try:
+            datetime.fromisoformat(stamp)
+        except ValueError:
+            return None
+        amount = int(Decimal(bundle[3]) * 1_000_000)
+        if 0 < amount <= 2**40:
+            return stamp, f"{bundle[2].lower()}-download-estimate", "", "", "", amount
+        return None
     match = STAMP.match(line.strip())
     if not match:
         return None

@@ -105,7 +105,8 @@ def combined_sections(period, stamp, summary):
     bins = activity_bins(period, date.fromisoformat(stamp), calendar)
     busiest_bins = sorted(((day, count) for day, count in bins if count), key=lambda row: (-row[1], row[0]))[:7]
     activity = {key: value for key, value in counts.items()
-                if key not in {"Mutes", "Unmutes", "Avatar switches", "Avatar downloads", "World downloads"}}
+                if key not in {"Mutes", "Unmutes", "Avatar switches", "Avatar downloads", "World downloads",
+                               "Accessory downloads"}}
     interval = "day" if period != "Yearly" else "week"
     if activity or busiest_bins:
         sections["activity"] = ("Activity", activity.items(), activity_chart(bins) + (
@@ -136,12 +137,19 @@ def combined_sections(period, stamp, summary):
     if voice:
         sections["voice"] = ("Voice", voice, "")
     sizes = summary["downloads"]
-    download_table = "".join(
-        f"<p><b>{label}</b><br>{sizes[kind]:,} bytes ({sizes[kind] / (1024 * 1024):,.2f} MiB)</p>"
-        for label, kind in (("Avatars", "avatar-download"), ("Worlds", "world-download")) if kind in sizes
-    )
-    if sizes:
-        download_table += f"<p><b>Total recorded</b><br>{sum(sizes.values()):,} bytes</p>"
+    download_rows = []
+    for label, kind in (("Avatars", "avatar-download"), ("Worlds", "world-download"), ("Accessories", "accessory-download")):
+        if value := sizes.get(kind):
+            download_rows.append(f"<p><b>{label}</b><br>{value:,} bytes ({value / (1024 * 1024):,.2f} MiB)</p>")
+        if estimate := sizes.get(kind + "-estimate"):
+            download_rows.append(f"<p><b>{label} · log estimate</b><br>{estimate / 1_000_000:,.2f} MB</p>")
+    if download_rows:
+        total = sum(sizes.values())
+        if any(kind.endswith("-estimate") for kind in sizes):
+            download_rows.append(f"<p><b>Total recorded estimate</b><br>{total / 1_000_000:,.2f} MB</p>")
+        else:
+            download_rows.append(f"<p><b>Total recorded</b><br>{total:,} bytes</p>")
+        download_table = "".join(download_rows)
         sections["downloads"] = ("Downloads", (), download_table)
     return sections
 

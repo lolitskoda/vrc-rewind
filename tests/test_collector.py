@@ -5,7 +5,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from collector import LogCollector, live_data, merge_event, open_store, parse, share_record
+from collector import LogCollector, live_data, merge_event, open_store, parse, private_activity, share_record
 from history_sources import read_history
 
 
@@ -30,6 +30,18 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(parse(log('Initialized PlayerAPI "Me" is local'))[1:], ("self", "", "Me"))
         self.assertIsNone(parse(log("OnPlayerJoined:<noise>")))
         self.assertIsNone(parse(log("Joining wrld_abc", "2026.02.30 00:00:00")))
+
+    def test_bundle_downloads_only_count_completed_log_lines(self):
+        prefix = "2026.12.07 23:40:00 Log - [AssetBundleDownloadManager] "
+        start = prefix + "Starting download of Avatar @ 2.15 MB, 0 still queued."
+        complete = prefix + ("Download for avatar (Worn:0 Dist:8.01) (2.15 MB) "
+                             "started 0.01 seconds and completed 0.29 seconds after queueing.")
+        self.assertIsNone(private_activity(start))
+        self.assertEqual(private_activity(complete)[1:], ("avatar-download-estimate", "", "", "", 2150000))
+        path = self.root / "output_log_bundle.txt"
+        path.write_text("\n".join([start, complete, complete]) + "\n", encoding="utf-8")
+        self.scanner.collect(self.db, self.root)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM rewind_events").fetchone()[0], 2)
 
     def test_partial_line_restart_and_unchanged_scan(self):
         file = self.root / "output_log_example.txt"
