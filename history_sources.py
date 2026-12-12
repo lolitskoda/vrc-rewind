@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections import Counter, defaultdict, deque
 from contextlib import closing
@@ -10,6 +11,14 @@ from pathlib import Path
 
 from avatar_history import SOURCES as AVATAR_SOURCES, avatar_rankings, read_avatar_history
 from recap_schedule import period_starts, recap_periods
+
+INVITE_TYPES = {
+    "invite": "Invites",
+    "requestInvite": "Invite requests",
+    "inviteResponse": "Invite replies",
+    "requestInviteResponse": "Request replies",
+}
+INVITE_METRICS = {f"{name} {direction}" for name in INVITE_TYPES.values() for direction in ("sent", "received")}
 
 
 @dataclass(frozen=True)
@@ -220,6 +229,8 @@ def read_events(key, path):
     matched = False
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
+        if key in AVATAR_SOURCES:
+            records.extend(read_invites(db))
         for spec in HISTORY_SOURCES[key].tables:
             columns = {row[1].lower(): row[1] for row in db.execute(f"PRAGMA table_info({spec.table})")}
 
@@ -285,9 +296,38 @@ def read_events(key, path):
                     location = location.split("~", 1)[0]
                 amount = int(elapsed) if isinstance(elapsed, (int, float)) and 1 < elapsed < 2**53 else 1
                 records.append((at, kind, entity, name, location, amount))
-    if not matched:
+    if not matched and not records:
         raise ValueError("No supported activity tables were found.")
     return records
+
+
+def read_invites(db):
+    def account(value):
+        return re.sub(r"[-_]", "", value.casefold()) if isinstance(value, str) else ""
+
+    for table, in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_notifications'"):
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)_notifications", table)
+        if not match:
+            continue
+        owner = account(match[1])
+        columns = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
+        if not {"id", "created_at", "type", "sender_user_id", "receiver_user_id"} <= columns:
+            continue
+        for identifier, stamp, kind, sender, recipient in db.execute(f"""
+            SELECT id, strftime('%Y-%m-%dT%H:%M:%f', created_at, 'localtime'),
+                   type, sender_user_id, receiver_user_id
+            FROM "{table}" WHERE type IN ('invite','requestInvite','inviteResponse','requestInviteResponse')
+        """):
+            if not identifier or not stamp or not 2 <= int(stamp[:4]) <= 9998:
+                continue
+            sender, recipient = account(sender), account(recipient)
+            if sender == owner and recipient and recipient != owner:
+                direction = "sent"
+            elif sender and sender != owner and recipient in {"", owner}:
+                direction = "received"
+            else:
+                continue
+            yield stamp, f"{INVITE_TYPES[kind]} {direction}", str(identifier), "", "", 1
 
 
 def distinct_events(rows):

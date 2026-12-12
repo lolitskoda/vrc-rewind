@@ -37,6 +37,8 @@ VRCX and VRCX-0 have been verified with real databases. Other companion sources 
 
 The Downloads card uses completed VRChat transfer records. Bundle logs that report rounded MB values appear as estimates for avatars, worlds, and accessories.
 
+The **Invites** card uses saved VRCX and VRCX-0 notifications to count invites, invite requests, and recorded replies. Direction is shown when the record identifies it. VRCX normally keeps incoming notifications, so these counts cannot establish how many outgoing requests went unanswered.
+
 | Companion | Default file or import |
 | --- | --- |
 | [VRCX](https://github.com/vrcx-team/VRCX/wiki) | `%APPDATA%\VRCX\VRCX.sqlite3` |

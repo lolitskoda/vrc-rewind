@@ -128,6 +128,26 @@ class HistorySourcesTests(unittest.TestCase):
                 self.assertEqual(summary["avatar_lifetime"], [("Fox", 7200000)])
                 self.assertEqual(summary["own_avatars"], [])
 
+    def test_invite_notifications_keep_direction_and_dedupe_across_companions(self):
+        schema = """
+            CREATE TABLE usrown_notifications(id TEXT, created_at TEXT, type TEXT,
+                                               sender_user_id TEXT, receiver_user_id TEXT);
+            INSERT INTO usrown_notifications VALUES
+                ('not_1','2026-11-12T18:00:00Z','invite','usr_friend','usr_own'),
+                ('not_2','2026-11-12T18:01:00Z','requestInvite','usr_own','usr_friend'),
+                ('not_3','2026-11-12T18:02:00Z','requestInviteResponse','usr_friend','usr_own'),
+                ('not_4','2026-11-12T18:03:00Z','invite','usr_friend',NULL),
+                ('not_5','2026-11-12T18:04:00Z','invite','usr_friend','usr_someone_else');
+        """
+        paths = {"vrcx": self.create("VRCX.sqlite3", schema), "vrcx0": self.create("VRCX-0.sqlite3", schema)}
+        with closing(open_store(self.root / "activity.sqlite3")) as db:
+            self.assertFalse(import_history(db, paths, 1))
+            counts = combined_history(db, [])[("Monthly", "2026-11-01")]["combined"]["counts"]
+            self.assertEqual(counts["Invites received"], 2)
+            self.assertEqual(counts["Invite requests sent"], 1)
+            self.assertEqual(counts["Request replies received"], 1)
+            self.assertNotIn("Invites sent", counts)
+
     def test_vrcx_variants_share_the_game_log_schema(self):
         path = self.create("history.sqlite3", """
             CREATE TABLE gamelog_location(created_at, world_name, owner_id);

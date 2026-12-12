@@ -5,7 +5,7 @@ from html import escape
 from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QTextDocument
 
-from history_sources import HISTORY_SOURCES
+from history_sources import HISTORY_SOURCES, INVITE_METRICS, INVITE_TYPES
 from recap_schedule import period_deadline
 from report import activity_bins, world_table
 from themes import THEMES
@@ -112,7 +112,7 @@ def combined_sections(period, stamp, summary, theme):
     bins = activity_bins(period, date.fromisoformat(stamp), calendar)
     busiest_bins = sorted(((day, count) for day, count in bins if count), key=lambda row: (-row[1], row[0]))[:7]
     activity = {key: value for key, value in counts.items()
-                if key not in {"Avatar switches", "Avatar downloads", "World downloads",
+                if key not in INVITE_METRICS and key not in {"Avatar switches", "Avatar downloads", "World downloads",
                                "Accessory downloads"}}
     if calendar:
         weekend_days = sum(date.fromisoformat(day).weekday() >= 5 for day in calendar)
@@ -139,6 +139,10 @@ def combined_sections(period, stamp, summary, theme):
                          ("Encounters", summary.get("encounters", sum(count for _, count in people))),
                          ("People seen more than once", summary.get("repeat_encounters", 0))]
         sections["people"] = ("People", people_counts, ranked_table(people, "Most seen", "Encounters"))
+    invites = [(label, counts[label]) for name in INVITE_TYPES.values() for direction in ("received", "sent")
+               if (label := f"{name} {direction}") in counts]
+    if invites:
+        sections["invites"] = ("Invites", invites, "<p>Counts reflect the notifications available in your companion database.</p>")
     if videos or counts.get("Video events"):
         video_table = ranked_table(videos, "Most played", "Plays") if videos else ""
         metrics = [("Video plays", counts.get("Video events", 0))]
