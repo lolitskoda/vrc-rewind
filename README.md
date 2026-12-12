@@ -101,6 +101,8 @@ GitHub's **Latest** badge and the legacy `release-updates` feed point permanentl
 
 ## Test and benchmark
 
+Version **1.2.0.0** matches observations in a short streaming window and skips full rewind rebuilds when log activity changes only the reader's file position. Background refreshes group recent events into one rebuild. Opening Rewinds or generating a report requests a fresh view. In a synthetic 120,000-observation comparison, peak Python allocation during aggregation fell from about 69 MiB to 4 MiB with identical report output.
+
 Run `python -m unittest discover -s tests -v` to test log parsing and migration, companion schemas, report deadlines and HTML output, the dashboard and themes, both sync modes, and download verification. Tests use temporary fixtures and loopback connections. Before publishing, the Windows release workflow verifies the app binary, both installation scopes, and the silent per-user update.
 
 Run `python -m tests.benchmark` on Windows for a synthetic comparison with 400 log files and 100,000 events. It reports the median unchanged scan, the time to aggregate activity, peak Python allocations during aggregation, and the activity count.

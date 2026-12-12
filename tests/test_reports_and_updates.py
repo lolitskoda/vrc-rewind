@@ -70,6 +70,9 @@ class ScheduleTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
+    def future_tag(self, offset=1):
+        return "v" + ".".join(map(str, (*app.VERSION[:-1], app.VERSION[-1] + offset)))
+
     def test_four_part_version_comparison_rejects_legacy_tags(self):
         self.assertEqual(app.release_version(app.VERSION_TAG), app.VERSION)
         self.assertFalse(app.release_version("v1.6.1"))
@@ -78,7 +81,7 @@ class UpdateTests(unittest.TestCase):
     def test_poll_checks_every_ten_minutes_and_auto_install_runs_once_per_day(self):
         dispatch = unittest.mock.Mock()
         window = SimpleNamespace(checking=False, setup_downloading=False, config={"updates": True}, dispatch=dispatch)
-        release = {"tag_name": "v1.1.5.16"}
+        release = {"tag_name": self.future_tag()}
         run_inline = lambda *, target, daemon: SimpleNamespace(start=target)
         with (
             tempfile.TemporaryDirectory() as folder,
@@ -95,8 +98,8 @@ class UpdateTests(unittest.TestCase):
             app.App.check_updates(window, False)
             self.assertEqual(fetch.call_count, 2)
             stage.assert_called_once()
-            dispatch.emit.assert_any_call("update", "v1.1.5.16")
-            dispatch.emit.assert_any_call("setup-update", ("v1.1.5.16", release, False, False))
+            dispatch.emit.assert_any_call("update", self.future_tag())
+            dispatch.emit.assert_any_call("setup-update", (self.future_tag(), release, False, False))
             window.checking = False
             app.App.check_updates(window, True)
             self.assertEqual(stage.call_count, 2)
@@ -127,10 +130,10 @@ class UpdateTests(unittest.TestCase):
 
     def test_missing_feed_uses_newest_valid_four_part_github_release(self):
         current = self.manifest()
-        next_release = self.manifest(tag="v1.1.5.16")
+        next_release = self.manifest(tag=self.future_tag())
         bridge = self.manifest(tag="v1.6.1")
-        prerelease = dict(self.manifest(tag="v1.1.5.17"), prerelease=True)
-        invalid = self.manifest(name="unexpected.exe", tag="v1.1.5.18")
+        prerelease = dict(self.manifest(tag=self.future_tag(2)), prerelease=True)
+        invalid = self.manifest(name="unexpected.exe", tag=self.future_tag(3))
         payload = json.dumps([bridge, prerelease, next_release, current, invalid]).encode()
         missing = HTTPError(app.UPDATE_MANIFEST, 404, "not found", None, None)
         with patch("app.urlopen", side_effect=[missing, io.BytesIO(payload)]) as request:

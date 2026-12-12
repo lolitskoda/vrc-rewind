@@ -1,4 +1,5 @@
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -6,7 +7,8 @@ import sqlite3
 from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from operator import itemgetter
 from pathlib import Path
 
 from avatar_history import SOURCES as AVATAR_SOURCES, avatar_rankings, read_avatar_history
@@ -330,32 +332,39 @@ def read_invites(db):
             yield stamp, f"{INVITE_TYPES[kind]} {direction}", str(identifier), "", "", 1
 
 
-def distinct_events(rows):
+def distinct_events(rows, *, chronological=False):
     """Match nearby observations one-to-one across sources, never within one source."""
-    indexed = defaultdict(deque)
-    events = []
-    for source, stamp, kind, entity, label, context, amount in sorted(rows, key=lambda row: (row[1], row[0])):
+    indexed = {}
+    active = deque()
+    window = timedelta(seconds=5)
+    ordered = rows if chronological else sorted(rows, key=itemgetter(1, 0))
+    for source, stamp, kind, entity, label, context, amount in ordered:
         time = datetime.fromisoformat(stamp)
+        cutoff = time - window
+        while active and active[0]["time"] < cutoff:
+            expired = active.popleft()
+            for alias in expired["aliases"]:
+                bucket = indexed[alias]
+                del bucket[id(expired)]
+                if not bucket:
+                    del indexed[alias]
+            yield expired
         identity = entity.casefold()
         name = label.strip().casefold() if label != entity else ""
         aliases = [(kind, prefix, value) for prefix, value in (("id", identity), ("name", name)) if value]
         candidates = {}
         for alias in aliases:
-            bucket = indexed[alias]
-            while bucket and (time - bucket[0][0]).total_seconds() > 5:
-                bucket.popleft()
-            for _, event in bucket:
+            for event in indexed.get(alias, {}).values():
                 exact_record = (time == event["time"] and context == event["context"] and
                                 ((identity and identity == event["identity"]) or
                                  (not identity and not event["identity"] and name)))
-                if ((time - event["time"]).total_seconds() <= 5
-                        and (source not in event["sources"] or exact_record)
+                if ((source not in event["sources"] or exact_record)
                         and (not kind.endswith("-download") or amount == event["amount"])
                         and (not identity or not event["identity"] or identity == event["identity"])
                         and (not context or not event["context"] or context.casefold() == event["context"].casefold())):
                     candidates[id(event)] = event
         if candidates:
-            event = min(candidates.values(), key=lambda item: abs((time - item["time"]).total_seconds()))
+            event = max(candidates.values(), key=itemgetter("time"))
             event["identity"] = event["identity"] or identity
             event["context"] = event["context"] or context
             event["amount"] = max(event["amount"], amount)
@@ -364,14 +373,14 @@ def distinct_events(rows):
                 event["named"] = True
         else:
             event = dict(time=time, stamp=stamp, kind=kind, identity=identity, label=label or entity,
-                         context=context, amount=amount, sources=set(), named=bool(name))
-            events.append(event)
+                         context=context, amount=amount, sources=set(), aliases=set(), named=bool(name))
+            active.append(event)
         event["sources"].add(source)
         for alias in aliases:
-            bucket = indexed[alias]
-            if not any(existing is event for _, existing in bucket):
-                bucket.append((event["time"], event))
-    return events
+            if alias not in event["aliases"]:
+                event["aliases"].add(alias)
+                indexed.setdefault(alias, {})[id(event)] = event
+    yield from active
 
 
 def combined_history(db, live_events, own_display_name=""):
@@ -386,7 +395,7 @@ def combined_history(db, live_events, own_display_name=""):
         counts, worlds = days.setdefault(day, (Counter(), Counter()))
         counts |= Counter(value["counts"])
         worlds |= Counter(dict(value["worlds"]))
-    actual = {}
+    actual = defaultdict(lambda: (Counter(), Counter()))
     extras = defaultdict(lambda: (Counter(), Counter(), Counter(), Counter()))
     world_time = defaultdict(Counter)
     timed_visits = Counter()
@@ -401,19 +410,27 @@ def combined_history(db, live_events, own_display_name=""):
                "avatar-download": "Avatar downloads", "world-download": "World downloads",
                "avatar-download-estimate": "Avatar downloads", "world-download-estimate": "World downloads",
                "accessory-download-estimate": "Accessory downloads"}
-    stored = list(db.execute("SELECT source, stamp, kind, identity, label, instance, amount FROM rewind_events"))
-    observations = stored + list(live_events)
-    self_ids = {identity.casefold() for _, _, kind, identity, label, _, _ in observations
-                if kind in {"joined", "left"} and identity.casefold().startswith("usr_")
-                and label.strip().casefold() in self_names}
-    for event in distinct_events(observations):
+    order = itemgetter(1, 0)
+    live_ordered = sorted(live_events, key=order)
+    self_ids = set()
+    if self_names:
+        self_ids.update(identity.casefold() for _, _, kind, identity, label, _, _ in live_ordered
+                        if kind in {"joined", "left"} and identity.casefold().startswith("usr_")
+                        and label.strip().casefold() in self_names)
+        own_rows = db.execute("SELECT DISTINCT identity, label FROM rewind_events WHERE kind IN ('joined', 'left')")
+        self_ids.update(identity.casefold() for identity, label in own_rows
+                        if identity.casefold().startswith("usr_") and label.strip().casefold() in self_names)
+    stored = db.execute("SELECT source, stamp, kind, identity, label, instance, amount "
+                        "FROM rewind_events ORDER BY stamp, source")
+    observations = heapq.merge(stored, live_ordered, key=order)
+    for event in distinct_events(observations, chronological=True):
         day = event["stamp"][:10]
         kind, label = event["kind"], event["label"]
         if kind in {"muted", "unmuted"}:
             continue
         if kind in {"joined", "left"} and (label.strip().casefold() in self_names or event["identity"] in self_ids):
             continue
-        counts, worlds = actual.setdefault(day, (Counter(), Counter()))
+        counts, worlds = actual[day]
         people, avatars, own_avatars, downloads = extras[day]
         counts[metrics.get(kind, kind)] += 1
         hours[day][event["time"].hour] += 1
@@ -437,7 +454,7 @@ def combined_history(db, live_events, own_display_name=""):
     for day, (counts, worlds) in actual.items():
         legacy_counts, legacy_worlds = days.setdefault(day, (Counter(), Counter()))
         days[day] = legacy_counts | counts, legacy_worlds | worlds
-    periods = {}
+    periods = defaultdict(lambda: (Counter(), Counter(), {}, Counter(), Counter(), Counter(), Counter(), {}))
     period_world_time = defaultdict(Counter)
     period_videos = defaultdict(Counter)
     period_hours = defaultdict(Counter)
@@ -446,8 +463,7 @@ def combined_history(db, live_events, own_display_name=""):
     for day, (counts, worlds) in days.items():
         counts["World visits"] = max(counts.get("World visits", 0), worlds.total())
         for key in recap_periods(date.fromisoformat(day)):
-            totals, ranking, calendar, people, avatars, own_avatars, downloads, details = periods.setdefault(
-                key, (Counter(), Counter(), {}, Counter(), Counter(), Counter(), Counter(), {}))
+            totals, ranking, calendar, people, avatars, own_avatars, downloads, details = periods[key]
             totals.update(counts)
             ranking.update(worlds)
             calendar[day] = counts.total()

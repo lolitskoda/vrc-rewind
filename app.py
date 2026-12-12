@@ -39,7 +39,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 1, 5, 15)
+VERSION = (1, 2, 0, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -372,6 +372,7 @@ class App(QMainWindow):
         self.setMinimumSize(820, 600)
         self.dispatch.connect(self.handle_message, Qt.ConnectionType.QueuedConnection)
         self.changed = threading.Event()
+        self.rewind_refresh = threading.Event()
         self.backup_requested = threading.Event()
         self.cloud_prompted = False
         self.rebuild = threading.Event()
@@ -847,6 +848,9 @@ class App(QMainWindow):
         self.ensure_ui()
         self.pages.setCurrentIndex(index)
         self.navigation[index].setChecked(True)
+        if index == 1:
+            self.rewind_refresh.set()
+            self.changed.set()
         if index == 3:
             self.refresh_addresses()
         if reveal:
@@ -1062,10 +1066,11 @@ class App(QMainWindow):
         if self.stop.is_set():
             return
         scanner = LogCollector()
-        archive, archive_paths, archive_check = {}, None, 0
+        archive, archive_paths, archive_check, last_config = {}, None, 0, None
         import_status = ""
         own_name = None
-        previous_display, last_event = None, None
+        previous_display, last_live, last_private = None, None, None
+        archive_dirty, next_archive_refresh = True, 0
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
         backup_check = 0
         try:
@@ -1085,30 +1090,45 @@ class App(QMainWindow):
                         return
                     delay = 12
                     try:
-                        paths = history_paths(config, self.history_defaults)
+                        paths = archive_paths
+                        if rebuild or config is not last_config or now >= archive_check:
+                            paths = history_paths(config, self.history_defaults)
+                            last_config = config
                         check_sources = rebuild or paths != archive_paths or now >= archive_check
+                        imported = False
                         if check_sources:
+                            before_import = db.total_changes
                             import_status = import_history(db, paths, time.time(), force=rebuild)
+                            imported = db.total_changes != before_import
                             if rebuild and not import_status:
                                 import_status = "Companion history sync complete."
                             archive_paths, archive_check = paths, now + 3600
-                        before = db.total_changes
                         count = scanner.collect(db, Path(config["logs"]))
-                        if db.total_changes != before:
-                            delay = 4
-                        newest = db.execute("SELECT coalesce(max(seq),0) FROM shared_events").fetchone()[0]
-                        live_changed = newest != last_event
+                        newest, context, private = db.execute("""
+                            SELECT (SELECT max(seq) FROM shared_events),
+                                   (SELECT max(rowid) FROM rewind_visit_context),
+                                   (SELECT max(rowid) FROM rewind_events)
+                        """).fetchone()
+                        live_revision = newest, context
+                        live_changed = live_revision != last_live
                         if live_changed:
                             summary, live_events = live_data(db, include_events=True)
-                            last_event = newest
+                            last_live = live_revision
                             delay = 4
                         archive_changed = False
                         configured_name = config.get("own_display_name") or ""
-                        if live_changed or check_sources or db.total_changes != before or configured_name != own_name:
+                        name_changed = configured_name != own_name
+                        archive_dirty |= live_changed or imported or private != last_private or name_changed
+                        last_private = private
+                        requested = self.rewind_refresh.is_set() or not self.report_requests.empty()
+                        self.rewind_refresh.clear()
+                        if archive_dirty and (requested or rebuild or name_changed or now >= next_archive_refresh):
                             own_name = configured_name
                             fresh = combined_history(db, live_events, own_name)
                             archive_changed = fresh != archive
                             archive = fresh
+                            archive_dirty = False
+                            next_archive_refresh = now + 25
                         if (live_changed or archive_changed or today != last_report_day
                                 or (report_retry is not None and now >= report_retry)):
                             report_retry = None
@@ -1149,6 +1169,8 @@ class App(QMainWindow):
                             self.dispatch.emit("status", status)
                         previous_display = status
                     midnight = datetime.combine(today + timedelta(days=1), local_time.min).timestamp()
+                    if archive_dirty:
+                        delay = min(delay, max(0.05, next_archive_refresh - time.monotonic()))
                     self.changed.wait(min(delay, max(0.05, midnight - time.time())))
         except sqlite3.Error as error:
             self.dispatch.emit("status", f"Could not open local activity storage. {error}")
