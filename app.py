@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
+from cloud_backup import STORAGE_ESTIMATE, backup_target, detected_folders, save_backup
 from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
 from recap_schedule import period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
@@ -38,7 +39,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 3, 0)
+VERSION = (1, 4, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -345,6 +346,8 @@ class App(QMainWindow):
         self.setMinimumSize(820, 600)
         self.dispatch.connect(self.handle_message, Qt.ConnectionType.QueuedConnection)
         self.changed = threading.Event()
+        self.backup_requested = threading.Event()
+        self.cloud_prompted = False
         self.rebuild = threading.Event()
         self.report_requests = queue.Queue()
         self.stop = threading.Event()
@@ -373,6 +376,12 @@ class App(QMainWindow):
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.config = {}
+        try:
+            selected_backup = json.loads((DATA / "cloud-backup.json").read_bytes())["folder"]
+            self.cloud_folder = Path(selected_backup) if selected_backup else None
+            self.cloud_prompted = True
+        except (OSError, ValueError, TypeError, KeyError):
+            self.cloud_folder = None
         self.history_defaults = default_source_paths()
         self.theme = theme_key(self.config.get("theme"))
         apply_theme(self.qt_app, THEMES[self.theme])
@@ -594,6 +603,25 @@ class App(QMainWindow):
                      "Nexus requires a decrypted export from its Privacy settings.", "muted")
         hint.setWordWrap(True)
         companions.addWidget(hint)
+        cloud = panel(content, "Cloud database backup")
+        cloud_info = label(STORAGE_ESTIMATE, "muted")
+        cloud_info.setWordWrap(True)
+        cloud.addWidget(cloud_info)
+        self.cloud_destination = label("", "muted")
+        self.cloud_destination.setWordWrap(True)
+        cloud.addWidget(self.cloud_destination)
+        self.cloud_status = label("", "muted")
+        self.cloud_status.setWordWrap(True)
+        cloud.addWidget(self.cloud_status)
+        cloud_actions = QHBoxLayout()
+        cloud_actions.addWidget(button("Choose backup folder…", self.choose_cloud_folder))
+        self.backup_button = button("Back up now", self.request_cloud_backup)
+        cloud_actions.addWidget(self.backup_button)
+        self.disable_backup_button = button("Turn off backup", lambda: self.set_cloud_folder(None))
+        cloud_actions.addWidget(self.disable_backup_button)
+        cloud_actions.addStretch()
+        cloud.addLayout(cloud_actions)
+        self.show_cloud_destination()
         behavior = panel(content, "Startup and updates")
         self.startup = QCheckBox("Start in the tray when I sign in to Windows")
         self.startup.setChecked(self.config.get("startup", True))
@@ -803,7 +831,10 @@ class App(QMainWindow):
                 self.offer_setup()
 
     def offer_setup(self, manual=False):
-        if installed_executable() or self.setup_downloading:
+        installed = installed_executable()
+        if installed == Path(sys.executable):
+            self.offer_cloud_backup()
+        if installed or self.setup_downloading:
             return
         if not manual and (not self.config or self.config.get("keep_portable") or self.setup_prompted):
             return
@@ -829,6 +860,66 @@ class App(QMainWindow):
                     QMessageBox.warning(self, "Could not save preference", str(error))
         elif dialog.clickedButton() == install:
             self.download_setup()
+
+    def offer_cloud_backup(self):
+        if self.cloud_prompted or not self.isVisible():
+            return
+        self.cloud_prompted = True
+        folders = detected_folders()
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Cloud database backup")
+        dialog.setText("Would you like to back up your Rewind database to cloud storage?")
+        dialog.setInformativeText(
+            "Rewind keeps its working database on this PC and saves a daily copy to the folder you choose. "
+            "The backup contains your recorded activity. " + STORAGE_ESTIMATE
+        )
+        detected = dialog.addButton(f"Back up to {folders[0][0]}", QMessageBox.ButtonRole.AcceptRole) if folders else None
+        browse = dialog.addButton("Choose a folder…", QMessageBox.ButtonRole.ActionRole)
+        local = dialog.addButton("Keep local only", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(local)
+        dialog.exec()
+        selected = dialog.clickedButton()
+        if detected is not None and selected == detected:
+            self.set_cloud_folder(folders[0][1])
+        elif selected == browse:
+            self.choose_cloud_folder()
+        elif selected == local:
+            self.set_cloud_folder(None)
+
+    def choose_cloud_folder(self):
+        folders = detected_folders()
+        suggested = self.cloud_folder or (folders[0][1] if folders else Path.home())
+        selected = QFileDialog.getExistingDirectory(self, "Choose a cloud backup folder", str(suggested))
+        if selected:
+            self.set_cloud_folder(Path(selected))
+
+    def set_cloud_folder(self, folder):
+        state = DATA / "cloud-backup.json"
+        temporary = state.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps({"folder": str(folder) if folder else None}), encoding="utf-8")
+            temporary.replace(state)
+        except OSError as error:
+            QMessageBox.warning(self, "Could not save backup settings", str(error))
+            return
+        self.cloud_folder = folder
+        self.cloud_prompted = True
+        self.show_cloud_destination()
+        if folder:
+            self.request_cloud_backup()
+        else:
+            self.cloud_status.clear()
+
+    def show_cloud_destination(self):
+        folder = self.cloud_folder
+        self.cloud_destination.setText(f"Daily backup folder · {folder}" if folder else "Cloud backup is off.")
+        self.backup_button.setEnabled(bool(folder))
+        self.disable_backup_button.setEnabled(bool(folder))
+
+    def request_cloud_backup(self):
+        self.cloud_status.setText("Backup queued…")
+        self.backup_requested.set()
+        self.changed.set()
 
     def open_update(self):
         if self.setup_update:
@@ -950,6 +1041,7 @@ class App(QMainWindow):
         own_name = None
         previous_display, last_event = None, None
         published, scheduled, report_retry, last_report_day = {}, frozenset(), None, None
+        backup_check = 0
         try:
             with closing(open_store(DATA / "activity.sqlite3")) as db:
                 while not self.stop.is_set():
@@ -1019,6 +1111,12 @@ class App(QMainWindow):
                         if rebuild or live_changed or archive_changed or display != previous_display:
                             self.dispatch.emit("data", (summary, archive, status, import_status, scheduled))
                         previous_display = display
+                        folder = self.cloud_folder
+                        if folder and (self.backup_requested.is_set() or now >= backup_check):
+                            requested = self.backup_requested.is_set()
+                            self.backup_requested.clear()
+                            backup_check = now + 900
+                            self.back_up_database(db, folder, requested)
                     except (OSError, sqlite3.Error) as error:
                         status = f"Could not read live activity. Retrying. {error}"
                         if status != previous_display:
@@ -1028,6 +1126,20 @@ class App(QMainWindow):
                     self.changed.wait(min(delay, max(0.05, midnight - time.time())))
         except sqlite3.Error as error:
             self.dispatch.emit("status", f"Could not open local activity storage. {error}")
+
+    def back_up_database(self, db, folder, requested):
+        try:
+            target = backup_target(db, folder)
+            if requested or not target.is_file() or time.time() - target.stat().st_mtime >= 86400:
+                save_backup(db, target, cancelled=lambda: self.stop.is_set() or self.cloud_folder != folder)
+            size = target.stat().st_size / (1024 * 1024)
+            stamp = datetime.fromtimestamp(target.stat().st_mtime).strftime("%b %d, %Y at %H:%M")
+            self.dispatch.emit("backup-status", (folder, f"Backup saved {stamp} · {size:,.1f} MiB"))
+        except InterruptedError:
+            return
+        except (OSError, sqlite3.Error, ValueError) as error:
+            logging.warning("Cloud database backup failed.", exc_info=True)
+            self.dispatch.emit("backup-status", (folder, f"Backup could not be saved. {error}"))
 
     @staticmethod
     def fill(table, rows):
@@ -1183,7 +1295,7 @@ class App(QMainWindow):
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
     def handle_message(self, action, value):
-        if not self.ui_ready and action in {"data", "status", "lan-status"}:
+        if not self.ui_ready and action in {"data", "status", "lan-status", "backup-status"}:
             self.pending_view.pop(action, None)
             self.pending_view[action] = action, value
             return
@@ -1210,6 +1322,10 @@ class App(QMainWindow):
             self.status.setText(value)
         elif action == "lan-status":
             self.lan_status.setText(value)
+        elif action == "backup-status":
+            folder, message = value
+            if self.cloud_folder == folder:
+                self.cloud_status.setText(message)
         elif action == "update":
             self.available_version = value
             self.tray.setToolTip(f"VRC Rewind — {value} available")

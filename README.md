@@ -73,6 +73,12 @@ Rewind uses the file to exchange activity while keeping a separate local databas
 
 Rewind stores activity, settings, and reports in `%LOCALAPPDATA%\VRCRewind`. Activity stays on your computer unless you enable sync. GitHub receives requests to check for and download updates. Your logs, databases, and reports stay out of those requests.
 
+### Optional cloud backups
+
+On the first visible launch after Setup, Rewind offers to back up its database to a detected OneDrive, Dropbox, Google Drive, or iCloud Drive folder, or a folder you select. The working database stays on the PC. Rewind writes one SQLite snapshot for this profile to the chosen folder roughly every 24 hours while running. You can change the folder, back up immediately, or turn backups off under **Settings → Cloud database backup**. Turning backups off leaves any existing cloud copy in place.
+
+A synthetic database measurement projected about **2.3 GiB** for ten years at 1,000 VRChat log events and 1,000 companion records per day. Allow about **5 GiB** for growth and a backup in progress. Cloud version history may use additional space. Backup copies contain the Rewind database and exclude original logs, companion databases, and exported images.
+
 Rewind checks at launch and every 10 minutes while running. **Outdated** appears below the version when an update is available. Click the version to jump to the update controls. With automatic installs enabled, Rewind can attempt a per-user install once per local calendar day. Manual installs are available anytime. Setup is verified against the published SHA-256 checksum. If a background install fails, Rewind opens normal Windows Setup. All-users updates require administrator approval.
 
 For a manual install, right-click the Rewind tray icon and choose **Quit** before running Setup. Closing the dashboard leaves Rewind running and can prevent Windows from replacing the executable. The latest automatic installer log is at `%LOCALAPPDATA%\VRCRewind\setup\last-install.log`.

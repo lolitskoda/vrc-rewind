@@ -25,6 +25,38 @@ class DashboardTests(unittest.TestCase):
         cls.qt = QApplication.instance() or QApplication(["rewind-tests"])
         cls.qt.setQuitOnLastWindowClosed(False)
 
+    def test_cloud_backup_stays_off_until_chosen_and_worker_saves_one_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"logs": str(root), "updates": False, "startup": False}))
+            cloud = root / "OneDrive fixture"
+            cloud.mkdir()
+            with (
+                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=root / "rewinds"),
+                patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+                patch("app.LanSync"),
+            ):
+                window = app.App(self.qt)
+                try:
+                    self.assertFalse(window.backup_button.isEnabled())
+                    self.assertEqual(list(cloud.iterdir()), [])
+                    loop = QEventLoop()
+                    window.dispatch.connect(lambda action, _: loop.quit() if action == "backup-status" else None)
+                    window.set_cloud_folder(cloud)
+                    QTimer.singleShot(3500, loop.quit)
+                    loop.exec()
+                    copies = list((cloud / "VRC Rewind").glob("activity-*.sqlite3"))
+                    self.assertEqual(len(copies), 1)
+                    self.assertIn("Backup saved", window.cloud_status.text())
+                    self.assertEqual(json.loads((root / "cloud-backup.json").read_text())["folder"], str(cloud))
+                    window.set_cloud_folder(None)
+                    self.assertFalse(window.backup_button.isEnabled())
+                    self.assertTrue(copies[0].is_file())
+                finally:
+                    window.quit()
+                    window.deleteLater()
+
     def test_worker_updates_dashboard_and_generates_reports(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
