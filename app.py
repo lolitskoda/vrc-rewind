@@ -39,7 +39,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 1, 0)
+VERSION = (1, 2, 1, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -456,7 +456,7 @@ class App(QMainWindow):
             self.show()
         self.worker_thread = threading.Thread(target=self.worker, name="Rewind activity", daemon=True)
         self.worker_thread.start()
-        self.sync = LanSync(DATA / "activity.sqlite3", lambda status: self.dispatch.emit("lan-status", status))
+        self.sync = LanSync(DATA / "activity.sqlite3", self.publish_lan_status)
         self.sync.configure(self.config.get("lan", {}))
         if "--smoke-test" not in sys.argv:
             QTimer.singleShot(UPDATE_CHECK_INTERVAL if "--skip-update" in sys.argv else 1800, self.periodic_update)
@@ -775,15 +775,18 @@ class App(QMainWindow):
         hint.setWordWrap(True)
         files.addWidget(hint)
         connection.addWidget(self.file_box)
+        self.lan_history = QCheckBox("Share imported rewind history")
+        self.lan_history.setChecked(bool(lan.get("history")))
+        connection.addWidget(self.lan_history)
         lan_actions = QHBoxLayout()
         lan_actions.addWidget(button("Save LAN settings", self.save_lan, "accent"))
         lan_actions.addWidget(button("Sync now", self.sync_lan_now))
         lan_actions.addStretch()
         connection.addLayout(lan_actions)
         local_data = panel(content, "What gets shared")
-        description = label("Sync shares world visits and player activity. Pairing encrypts the network exchange. "
-                            "Each PC keeps a local copy and rebuilds its reports. Raw VRChat logs, companion databases, "
-                            "account data, and settings stay on their original PC.", "muted")
+        description = label("Sync shares world visits and player activity. Enable history sharing on both PCs for imported "
+                            "activity, avatar history, and recorded media and invite events. Pairing encrypts the exchange. "
+                            "Raw logs, original companion files, and settings stay on their original PC.", "muted")
         description.setWordWrap(True)
         local_data.addWidget(description)
         content.addStretch()
@@ -806,6 +809,7 @@ class App(QMainWindow):
 
     def show_lan_controls(self, *_):
         mode = self.lan_mode.currentData()
+        self.lan_history.setEnabled(mode != "off")
         self.host_box.setVisible(mode == "host")
         self.join_box.setVisible(mode == "join")
         self.file_box.setVisible(mode == "file")
@@ -822,6 +826,10 @@ class App(QMainWindow):
             self.show_page(2)
             return
         lan = dict(self.config.get("lan", {}), mode=self.lan_mode.currentData())
+        if self.lan_history.isChecked() and lan["mode"] != "off":
+            lan["history"] = True
+        else:
+            lan.pop("history", None)
         try:
             if lan["mode"] == "host":
                 address = self.lan_address.currentData()
@@ -1130,14 +1138,17 @@ class App(QMainWindow):
                             before_import = db.total_changes
                             import_status = import_history(db, paths, time.time(), force=rebuild)
                             imported = db.total_changes != before_import
+                            if rebuild and imported and config.get("lan", {}).get("history"):
+                                self.sync.sync_now()
                             if rebuild and not import_status:
                                 import_status = "Companion history sync complete."
                             archive_paths, archive_check = paths, now + 3600
                         count = scanner.collect(db, Path(config["logs"]))
-                        newest, context, private = db.execute("""
+                        newest, context, private, synced = db.execute("""
                             SELECT (SELECT max(seq) FROM shared_events),
                                    (SELECT max(rowid) FROM rewind_visit_context),
-                                   (SELECT max(rowid) FROM rewind_events)
+                                   (SELECT max(seq) FROM history_sync),
+                                   EXISTS (SELECT 1 FROM sync_state WHERE name='synced_rewind_history')
                         """).fetchone()
                         live_revision = newest, context
                         live_changed = live_revision != last_live
@@ -1183,9 +1194,17 @@ class App(QMainWindow):
                             except OSError as error:
                                 self.dispatch.emit("notice", f"Could not write the HTML report. {error}")
                         status = f"Watching {count} VRChat log file(s)" if count else "Waiting for VRChat logs"
-                        display = (status, import_status, today, scheduled)
+                        history_status = import_status
+                        if import_status.startswith("No companion databases found"):
+                            if synced:
+                                history_status = "Using rewind history synced from your other PCs."
+                            elif config.get("lan", {}).get("history"):
+                                history_status = "Waiting for shared rewind history. Enable history sharing on both PCs."
+                            elif config.get("lan", {}).get("mode") in {"host", "join", "file"}:
+                                history_status = "No local companion database. Turn on history sharing in LAN sync on both PCs."
+                        display = (status, history_status, today, scheduled)
                         if rebuild or live_changed or archive_changed or display != previous_display:
-                            self.dispatch.emit("data", (summary, archive, status, import_status, scheduled))
+                            self.dispatch.emit("data", (summary, archive, status, history_status, scheduled))
                         previous_display = display
                         folder = self.cloud_folder
                         if folder and (self.backup_requested.is_set() or now >= backup_check):
@@ -1241,10 +1260,20 @@ class App(QMainWindow):
         self.rewind_selections[self.period] = self.recap_date.currentData()
 
     def refresh_history(self):
-        self.history_status.setText("Importing companion history…")
+        lan = self.config.get("lan", {})
+        self.history_status.setText("Checking history on this PC and your synced PCs…" if lan.get("mode") in {"host", "join", "file"}
+                                    else "Importing companion history…")
         self.history_status.show()
         self.rebuild.set()
         self.changed.set()
+        if lan.get("mode") in {"host", "join", "file"}:
+            self.sync.sync_now()
+
+    def publish_lan_status(self, status):
+        self.dispatch.emit("lan-status", status)
+        if self.config.get("lan", {}).get("history"):
+            self.rewind_refresh.set()
+            self.changed.set()
 
     def sync_lan_now(self):
         self.lan_status.setText("Checking the saved LAN connection…")

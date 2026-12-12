@@ -25,7 +25,7 @@ Automatic reports use each PC’s local clock.
 
 December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Download PNG** saves the full report, a single section, or each section as a separate image. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
-Weekly, Monthly, and Yearly use the same responsive card layout. Use the section picker to explore highlights, activity, top worlds, people, avatars, voice, and downloads. **Activity** can focus on an individual day, and **Surprise me** picks a recorded day. **Sync history now** imports configured companion databases immediately. **LAN sync → Sync now** checks the saved connection or shared file.
+Weekly, Monthly, and Yearly use the same responsive card layout. Use the section picker to explore highlights, activity, top worlds, people, avatars, and downloads. **Activity** can focus on an individual day, and **Surprise me** picks a recorded day. **Sync history now** imports configured companion databases and asks the saved LAN connection or shared file for updates. Shared history appears even on a PC without companion apps.
 
 ## Supported companion databases
 
@@ -63,13 +63,13 @@ If the host address changes, copy its current pairing code to the other PCs agai
 
 Sync is off by default. Each PC keeps its own database. The host and paired devices exchange encrypted activity records in both directions, skip duplicates, and rebuild their local reports from the combined activity. Keep the host running to exchange new records. PCs can collect activity while disconnected and catch up when they reconnect.
 
-LAN sync shares recorded world visits and player activity. Raw logs, companion databases, companion-only history, account data, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
+LAN sync shares recorded world visits and player activity. To include imported Rewind records, enable **Share imported rewind history** under **LAN sync** on both PCs and save. Update both PCs to v1.2.1.1 or later for this option. The shared records include activity, avatar history, and supported media and invite records. Raw logs, original companion databases, and settings stay on the original PC. Anyone with the pairing code can join. Use **Reset code** if you need to revoke the old code, then pair trusted PCs again. Turning sync off stops future exchanges, and copies already received stay available.
 
 ### Use a shared file instead
 
 On each PC, open **LAN sync → Use a shared file**, choose the same writable `.rewind-sync` file, and save. Rewind creates it if it does not exist. Use a Windows network share, for example `\\server\shared\activity.rewind-sync`, or a common local folder for accounts on the same PC. A shared file needs no running Rewind host or pairing code. Use a share that supports Windows file locking, since cloud folders with separate copies on each PC do not coordinate concurrent writes.
 
-Rewind uses the file to exchange activity while keeping a separate local database for each account. The file relies on your Windows share and file permissions, so give access only to people who should see the recorded activity.
+Rewind uses the file to exchange activity while keeping a separate local database for each account. With imported history sharing enabled, it uses a companion `.history.rewind-sync` file alongside the selected file. Older clients can keep using their original activity file. Both files rely on Windows share and file permissions, so give access only to people who should see the recorded activity.
 
 ## Local data and updates
 

@@ -102,10 +102,26 @@ def open_store(path):
             source TEXT NOT NULL, account TEXT NOT NULL, avatar TEXT NOT NULL, name TEXT NOT NULL,
             started REAL NOT NULL, ended REAL NOT NULL, PRIMARY KEY(source, account, avatar, started, ended)
         );
+        CREATE TABLE IF NOT EXISTS history_sync (
+            seq INTEGER PRIMARY KEY, category TEXT NOT NULL, row_number INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS share_rewind_event AFTER INSERT ON rewind_events BEGIN
+            INSERT INTO history_sync(category, row_number) VALUES ('event', new.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS share_avatar_lifetime AFTER INSERT ON avatar_lifetime BEGIN
+            INSERT INTO history_sync(category, row_number) VALUES ('lifetime', new.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS share_avatar_wear AFTER INSERT ON avatar_wear BEGIN
+            INSERT INTO history_sync(category, row_number) VALUES ('wear', new.rowid);
+        END;
     """)
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("INSERT OR IGNORE INTO sync_state VALUES ('database_id', ?)", (uuid.uuid4().hex,))
+        if not db.execute("SELECT 1 FROM sync_state WHERE name='history_sync_v1'").fetchone():
+            for category, table in (("event", "rewind_events"), ("lifetime", "avatar_lifetime"), ("wear", "avatar_wear")):
+                db.execute(f"INSERT INTO history_sync(category, row_number) SELECT ?, rowid FROM {table}", (category,))
+            db.execute("INSERT INTO sync_state VALUES ('history_sync_v1', '1')")
         if not db.execute("SELECT 1 FROM sync_state WHERE name='rewind_events_v1'").fetchone():
             db.execute("DELETE FROM progress")
             db.execute("DELETE FROM history_imports")

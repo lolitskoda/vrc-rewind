@@ -10,6 +10,7 @@ from time import sleep
 from unittest.mock import patch
 
 from collector import live_data, merge_event, open_store, share_record
+from history_sources import combined_history
 from lan_sync import LanHost, exchange, local_addresses, make_code, read_code, sync_file
 
 
@@ -26,6 +27,44 @@ class SyncTests(unittest.TestCase):
 
     def database(self, name):
         return open_store(self.root / name)
+
+    def test_paired_and_shared_file_rewinds_include_companion_history_without_a_local_source(self):
+        secret = os.urandom(32)
+        with (closing(self.database("host-history")) as host, closing(self.database("source")) as source,
+              closing(self.database("peer")) as peer, closing(self.database("file-peer")) as file_peer):
+            path = self.root / "history.rewind-sync"
+            with source:
+                source.execute("INSERT INTO rewind_events VALUES (?,?,?,?,?,?,?)",
+                               ("vrcx", "2026-11-09T12:00:00.125", "visit", "wrld_fixture", "Shared World", "100", 60000))
+                source.execute("INSERT INTO rewind_events VALUES (?,?,?,?,?,?,?)",
+                               ("vrcx", "2026-11-09T12:01:00", "Invites received", "fixture-notification", "", "", 1))
+                source.execute("INSERT INTO avatar_lifetime VALUES (?,?,?,?,?)",
+                               ("vrcx", "usrfixture", "avtr_fixture", "Shared Avatar", 120000))
+            with LanHost("127.0.0.1", secret, self.root / "host-history", port=0, share_history=True) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    exchange(source, "127.0.0.1", secret, server.server_port)
+                    self.assertEqual(host.execute("SELECT count(*) FROM rewind_events").fetchone()[0], 0)
+                    for db in (source, peer, source, peer):
+                        for _ in range(6):
+                            if not exchange(db, "127.0.0.1", secret, server.server_port, share_history=True):
+                                break
+                        else:
+                            self.fail("Companion sync did not catch up")
+                finally:
+                    server.shutdown()
+                    thread.join()
+            for db in (source, file_peer, source, file_peer):
+                while sync_file(db, str(path), history=True):
+                    pass
+            for db in (host, peer, file_peer):
+                report = combined_history(db, [])[("Monthly", "2026-11-01")]["combined"]
+                self.assertEqual(report["worlds"], [("Shared World", 1)])
+                self.assertEqual(report["counts"]["Invites received"], 1)
+                self.assertEqual(report["avatar_lifetime"], [("Shared Avatar", 120000)])
+                self.assertTrue(db.execute("SELECT 1 FROM sync_state WHERE name='synced_rewind_history'").fetchone())
+            self.assertEqual(len(path.read_bytes().splitlines()), 4)
 
     def test_pairing_code_rejects_invalid_codes_and_public_addresses(self):
         secret = os.urandom(32)

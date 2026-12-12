@@ -19,6 +19,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from collector import merge_event
+from history_sync import merge_history, read_history_page, validate_history
 
 PORT = 47842
 PAGE = 100
@@ -33,6 +34,7 @@ LAN_RANGES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "19
 KINDS = {"visit", "next-name", "name", "self", "joined", "left", "exit"}
 FILE_SUFFIX = ".rewind-sync"
 FILE_FORMAT = "VRCRewind shared activity v1"
+HISTORY_FILE_FORMAT = "VRCRewind shared history v1"
 MAX_LINE = 16 * 1024
 
 
@@ -130,25 +132,41 @@ def database_id(db):
     return db.execute("SELECT value FROM sync_state WHERE name='database_id'").fetchone()[0]
 
 
-def respond(db, message):
+def respond(db, message, share_history=False):
     events = validate_events(message["events"])
     known = message["database"]
     after = cursor(message["after"])
     identity = database_id(db)
+    history = message.get("history") if share_history else None
+    if history is not None and not isinstance(history, dict):
+        raise ValueError("Invalid history request.")
+    if history is not None:
+        history_after = cursor(history["after"])
+        incoming_history = validate_history(history["events"])
     with db:
         for record in events:
             merge_event(db, record)
+        if history is not None:
+            for record in incoming_history:
+                merge_history(db, record)
+            if incoming_history:
+                db.execute("INSERT OR IGNORE INTO sync_state VALUES ('synced_rewind_history', '1')")
     next_cursor, outgoing = read_page(db, after if known == identity else 0)
-    return {"database": identity, "next": next_cursor, "events": outgoing}
+    reply = {"database": identity, "next": next_cursor, "events": outgoing}
+    if history is not None:
+        next_history, outgoing_history, more = read_history_page(db, history_after if known == identity else 0)
+        reply["history"] = {"next": next_history, "events": outgoing_history, "more": more}
+    return reply
 
 
 class LanHost(HTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, address, secret, database, port=PORT):
+    def __init__(self, address, secret, database, port=PORT, share_history=False):
         self.cipher = AESGCM(secret)
         self.database = database
         self.exchanges = 0
+        self.share_history = share_history
         super().__init__((address, port), LanHandler)
         self.timeout = 1.0
 
@@ -175,7 +193,7 @@ class LanHandler(BaseHTTPRequestHandler):
             envelope = self.rfile.read(length)
             message = decode(self.server.cipher, REQUEST, envelope)
             with closing(sqlite3.connect(self.server.database, timeout=4)) as db:
-                reply = respond(db, message)
+                reply = respond(db, message, self.server.share_history)
             payload = encode(self.server.cipher, RESPONSE + envelope[:12], reply)
         except InvalidTag:
             self.send_error(403)
@@ -197,13 +215,21 @@ class LanHandler(BaseHTTPRequestHandler):
         return
 
 
-def exchange(db, address, secret, port=PORT):
+def exchange(db, address, secret, port=PORT, share_history=False):
     state_key = "peer:" + hashlib.sha256(address.encode() + secret + str(port).encode()).hexdigest()
     row = db.execute("SELECT value FROM sync_state WHERE name=?", (state_key,)).fetchone()
     known, sent, received = json.loads(row[0]) if row else ("", 0, 0)
     upload_cursor, events = read_page(db, sent)
+    message = {"database": known, "after": received, "events": events}
+    history_key = f"{state_key}:history"
+    if share_history:
+        history_row = db.execute("SELECT value FROM sync_state WHERE name=?", (history_key,)).fetchone()
+        history_sent, history_received, confirmed = json.loads(history_row[0]) if history_row else (0, 0, False)
+        next_history, upload_history, more_upload = (read_history_page(db, history_sent) if confirmed
+                                                     else (history_sent, [], False))
+        message["history"] = {"after": history_received, "events": upload_history}
     cipher = AESGCM(secret)
-    payload = encode(cipher, REQUEST, {"database": known, "after": received, "events": events})
+    payload = encode(cipher, REQUEST, message)
     connection = http.client.HTTPConnection(address, port, timeout=5)
     with closing(connection):
         connection.request("POST", PATH, body=payload, headers={"Content-Type": "application/octet-stream"})
@@ -230,7 +256,27 @@ def exchange(db, address, secret, port=PORT):
                 merge_event(db, record)
             db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
                        (state_key, json.dumps([identity, upload_cursor, after])))
-    return len(incoming) == PAGE or len(events) == PAGE or (bool(known) and identity != known)
+    more_history = False
+    if share_history and isinstance(reply.get("history"), dict):
+        history = reply["history"]
+        history_incoming = validate_history(history["events"])
+        history_after = cursor(history["next"])
+        if known and identity != known:
+            next_history = 0
+        state = (next_history, history_after, True)
+        if history_incoming or state != (history_sent, history_received, confirmed):
+            with db:
+                for record in history_incoming:
+                    merge_history(db, record)
+                if history_incoming:
+                    db.execute("INSERT OR IGNORE INTO sync_state VALUES ('synced_rewind_history', '1')")
+                db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)", (history_key, json.dumps(state)))
+        more_history = more_upload or bool(history.get("more")) or not confirmed
+    elif share_history and confirmed:
+        state = (0, 0, False) if known != identity else (history_sent, history_received, False)
+        with db:
+            db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)", (history_key, json.dumps(state)))
+    return len(incoming) == PAGE or len(events) == PAGE or more_history or (bool(known) and identity != known)
 
 
 def shared_file_path(value):
@@ -244,8 +290,11 @@ def file_line(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
 
 
-def sync_file(db, value):
+def sync_file(db, value, *, history=False):
     path = shared_file_path(value)
+    file_format = HISTORY_FILE_FORMAT if history else FILE_FORMAT
+    validate = validate_history if history else validate_events
+    merge = merge_history if history else merge_event
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_BINARY)
     with os.fdopen(fd, "r+b") as stream:
         try:
@@ -254,13 +303,13 @@ def sync_file(db, value):
             raise OSError("The file is busy. Rewind will retry shortly.") from error
         line = stream.readline(MAX_LINE)
         if not line:
-            line = file_line({"format": FILE_FORMAT, "id": uuid.uuid4().hex})
+            line = file_line({"format": file_format, "id": uuid.uuid4().hex})
             stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())
         try:
             header = json.loads(line)
-            if not line.endswith(b"\n") or header["format"] != FILE_FORMAT or not HEX32.fullmatch(header["id"]):
+            if not line.endswith(b"\n") or header["format"] != file_format or not HEX32.fullmatch(header["id"]):
                 raise ValueError
         except (KeyError, TypeError, ValueError, RecursionError) as error:
             raise ValueError("This is not a Rewind shared file.") from error
@@ -290,8 +339,10 @@ def sync_file(db, value):
                     stream.seek(position)
                     end = position
                     break
-                record = validate_events([json.loads(line)])[0]
-                identity = merge_event(db, record)
+                record = validate([json.loads(line)])[0]
+                identity = merge(db, record)
+                if history:
+                    db.execute("INSERT OR IGNORE INTO sync_state VALUES ('synced_rewind_history', '1')")
                 db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
                 position = stream.tell()
             # Import the existing file first, so copied activity is not appended again.
@@ -299,14 +350,26 @@ def sync_file(db, value):
                 db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
                            (state_key, json.dumps([position, upload_cursor])))
                 return True
-            rows = db.execute("""
-                SELECT seq, file_seen.identity IS NOT NULL, events.identity,stream,offset,stamp,kind,key,label
-                FROM shared_events AS events
-                LEFT JOIN file_seen ON file_seen.journal=? AND file_seen.identity=events.identity
-                WHERE seq>? ORDER BY seq LIMIT ?
-                """, (journal, upload_cursor, PAGE)).fetchall()
             appended = False
-            for upload_cursor, seen, identity, *record in rows:
+            if history:
+                upload_cursor, records, more = read_history_page(db, upload_cursor)
+                outgoing = []
+                for record in records:
+                    identity = hashlib.sha256(file_line(record)[:-1]).hexdigest()
+                    seen = db.execute("SELECT 1 FROM file_seen WHERE journal=? AND identity=?", (journal, identity)).fetchone()
+                    outgoing.append((identity, record, seen))
+            else:
+                rows = db.execute("""
+                    SELECT seq, file_seen.identity IS NOT NULL, events.identity,stream,offset,stamp,kind,key,label
+                    FROM shared_events AS events
+                    LEFT JOIN file_seen ON file_seen.journal=? AND file_seen.identity=events.identity
+                    WHERE seq>? ORDER BY seq LIMIT ?
+                    """, (journal, upload_cursor, PAGE)).fetchall()
+                if rows:
+                    upload_cursor = rows[-1][0]
+                outgoing = [(identity, record, seen) for _, seen, identity, *record in rows]
+                more = len(rows) == PAGE
+            for identity, record, seen in outgoing:
                 if not seen:
                     stream.write(file_line(record))
                     db.execute("INSERT OR IGNORE INTO file_seen VALUES (?,?)", (journal, identity))
@@ -318,7 +381,7 @@ def sync_file(db, value):
             if not row or (position, upload_cursor) != original:
                 db.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)",
                            (state_key, json.dumps([position, upload_cursor])))
-            return len(rows) == PAGE
+            return more
 
 
 class LanSync:
@@ -352,23 +415,39 @@ class LanSync:
                     self.host(configuration)
                 elif mode == "join":
                     address, secret = read_code(configuration["code"])
+                    more = False
                     with closing(sqlite3.connect(self.database, timeout=4)) as db:
                         before = db.total_changes
                         for _ in range(8):
-                            if self.stop.is_set() or self.changed.is_set() or not exchange(db, address, secret):
+                            if self.stop.is_set() or self.changed.is_set():
+                                break
+                            more = exchange(db, address, secret, share_history=configuration.get("history", False))
+                            if not more:
                                 break
                         if db.total_changes == before:
                             interval = 18
-                    self.publish(f"Synced with {address}")
+                    if more:
+                        interval = 1
+                    self.publish(f"{'Catching up with' if more else 'Synced with'} {address}")
                 elif mode == "file":
+                    more = False
                     with closing(sqlite3.connect(self.database, timeout=4)) as db:
                         before = db.total_changes
                         for _ in range(8):
-                            if self.stop.is_set() or self.changed.is_set() or not sync_file(db, configuration["file"]):
+                            if self.stop.is_set() or self.changed.is_set():
+                                break
+                            more = sync_file(db, configuration["file"])
+                            if configuration.get("history", False):
+                                journal = shared_file_path(configuration["file"])
+                                history_file = journal.with_name(journal.stem + ".history" + FILE_SUFFIX)
+                                more |= sync_file(db, str(history_file), history=True)
+                            if not more:
                                 break
                         if db.total_changes == before:
                             interval = 18
-                    self.publish("Shared file synced")
+                    if more:
+                        interval = 1
+                    self.publish("Catching up with the shared file" if more else "Shared file synced")
                 else:
                     self.publish("LAN sync is off")
             except PermissionError as error:
@@ -383,7 +462,8 @@ class LanSync:
         address = configuration["address"]
         if address not in local_addresses():
             raise ValueError("This computer’s LAN address changed. Choose its current address in Settings.")
-        with LanHost(address, bytes.fromhex(configuration["secret"]), self.database) as server:
+        with LanHost(address, bytes.fromhex(configuration["secret"]), self.database,
+                     share_history=configuration.get("history", False)) as server:
             self.publish(f"Sharing on {address} · waiting for paired devices")
             previous = server.exchanges
             while not self.stop.is_set() and not self.changed.is_set():

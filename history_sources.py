@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from operator import itemgetter
 from pathlib import Path
 
-from avatar_history import SOURCES as AVATAR_SOURCES, avatar_rankings, read_avatar_history
+from avatar_history import SOURCES as AVATAR_SOURCES, avatar_rankings, merge_lifetime, read_avatar_history
 from recap_schedule import period_starts, recap_periods
 
 INVITE_TYPES = {
@@ -216,9 +216,9 @@ def import_history(db, paths, now, *, force=False):
         with db:
             db.executemany("INSERT OR IGNORE INTO rewind_events VALUES (?,?,?,?,?,?,?)",
                            ((key, *event) for event in events))
-            db.executemany("INSERT OR REPLACE INTO avatar_lifetime VALUES (?,?,?,?,?)",
-                           ((key, *avatar) for avatar in lifetime))
-            db.executemany("INSERT OR REPLACE INTO avatar_wear VALUES (?,?,?,?,?,?)",
+            for avatar in lifetime:
+                merge_lifetime(db, key, *avatar)
+            db.executemany("INSERT OR IGNORE INTO avatar_wear VALUES (?,?,?,?,?,?)",
                            ((key, *avatar) for avatar in wear))
             db.execute("INSERT OR REPLACE INTO history_imports VALUES (?, ?, ?)", (key, str(path), now))
     if force and not found and not errors:
@@ -349,7 +349,8 @@ def distinct_events(rows, *, chronological=False):
                 if not bucket:
                     del indexed[alias]
             yield expired
-        identity = entity.casefold()
+        identity = (hashlib.sha256(entity.encode()).hexdigest() if entity.startswith(("https://", "http://"))
+                    else entity.casefold())
         name = label.strip().casefold() if label != entity else ""
         aliases = [(kind, prefix, value) for prefix, value in (("id", identity), ("name", name)) if value]
         candidates = {}

@@ -9,6 +9,18 @@ SOURCES = {"vrcx", "vrcx0", "vrcs"}
 TABLE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)_(avatar_history|avatar_wear_log)")
 
 
+def merge_lifetime(db, source, account, avatar, name, milliseconds):
+    previous = db.execute("SELECT name, milliseconds FROM avatar_lifetime WHERE source=? AND account=? AND avatar=?",
+                          (source, account, avatar)).fetchone()
+    if previous:
+        if name == avatar or (milliseconds <= previous[1] and previous[0] != avatar):
+            name = previous[0]
+        milliseconds = max(milliseconds, previous[1])
+    if previous != (name, milliseconds):
+        db.execute("INSERT OR REPLACE INTO avatar_lifetime VALUES (?,?,?,?,?)",
+                   (source, account, avatar, name, milliseconds))
+
+
 def read_avatar_history(db):
     tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     cache = {}
