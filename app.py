@@ -28,19 +28,19 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QScrollArea, QStackedWidget, QSystemTrayIcon, QTableWidget,
-    QSizePolicy, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QTableWidgetItem, QToolTip, QVBoxLayout, QWidget,
 )
 from collector import DEFAULT_LOGS, LogCollector, live_data, open_store
 from cloud_backup import STORAGE_ESTIMATE, backup_files, backup_target, detected_folders, import_cloud_backups, save_backup
 from history_sources import HISTORY_SOURCES, combined_history, default_source_paths, history_paths, import_history
-from recap_schedule import comparison_period, period_starts, scheduled_periods
+from recap_schedule import comparison_period, period_deadline, period_starts, scheduled_periods
 from lan_sync import FILE_SUFFIX, PORT, LanSync, local_addresses, make_code, read_code, shared_file_path
 from png_style import PngAppearanceDialog, export_style, read_styles
 from report import save_daily_csv, save_report
 from report_image import hidden_names, image_sections, render_rewind_image, save_rewind_image, sessions_card
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (2, 0, 1, 0)
+VERSION = (2, 0, 1, 1)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -350,18 +350,63 @@ def make_table(headers, maximum):
 
 class RewindPreview(QLabel):
     width_changed = Signal()
+    day_clicked = Signal(str)
 
     def __init__(self):
         super().__init__()
         self.setScaledContents(True)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.aspect = 1.0
+        self.day_regions = {}
+        self.hovered_day = None
+        self.setMouseTracking(True)
         self.setAccessibleName("Combined rewind report")
 
-    def set_image(self, image):
+    def set_image(self, image, day_regions):
         self.aspect = image.height() / image.width()
+        self.day_regions = day_regions
+        self.hovered_day = None
+        self.unsetCursor()
         self.setPixmap(QPixmap.fromImage(image))
         self.setFixedHeight(round(self.width() * self.aspect))
+
+    def day_at(self, position):
+        if not self.day_regions or not self.width() or not self.height():
+            return None
+        pixmap = self.pixmap()
+        point = QPointF(position.x() * pixmap.width() / self.width(),
+                        position.y() * pixmap.height() / self.height())
+        return next(((day, count) for day, (rect, count) in self.day_regions.items()
+                     if rect.contains(point)), None)
+
+    def mousePressEvent(self, event):
+        hit = self.day_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and hit:
+            QToolTip.hideText()
+            self.day_clicked.emit(hit[0])
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        hit = self.day_at(event.position())
+        if hit != self.hovered_day:
+            self.hovered_day = hit
+            if hit:
+                day, count = hit
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                QToolTip.showText(event.globalPosition().toPoint(),
+                                  f"{date.fromisoformat(day):%b %d, %Y} · {count:,} recorded events", self)
+            else:
+                QToolTip.hideText()
+                self.unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered_day = None
+        self.unsetCursor()
+        QToolTip.hideText()
+        super().leaveEvent(event)
 
     def resizeEvent(self, event):
         if event.size().width() != event.oldSize().width():
@@ -587,7 +632,7 @@ class App(QMainWindow):
         self.explore.currentIndexChanged.connect(self.render_archive)
         report_controls.addWidget(self.explore)
         self.explore_day = QComboBox()
-        self.explore_day.setAccessibleName("Explore active day")
+        self.explore_day.setAccessibleName("Explore a date")
         self.explore_day.currentIndexChanged.connect(self.render_archive)
         report_controls.addWidget(self.explore_day)
         self.surprise = button("Surprise me", self.surprise_day)
@@ -597,6 +642,7 @@ class App(QMainWindow):
         self.hide_export_names = QCheckBox("Hide names and titles in PNG exports")
         content.addWidget(self.hide_export_names)
         self.saved_rewind = RewindPreview()
+        self.saved_rewind.day_clicked.connect(self.focus_calendar_day)
         self.preview_resize = QTimer(self)
         self.preview_resize.setSingleShot(True)
         self.preview_resize.setInterval(90)
@@ -1310,10 +1356,18 @@ class App(QMainWindow):
         self.sync.sync_now()
 
     def surprise_day(self):
-        if self.explore_day.count() <= 1:
-            return
         self.explore.setCurrentIndex(self.explore.findData("activity"))
-        self.explore_day.setCurrentIndex(random.randrange(1, self.explore_day.count()))
+        if self.explore_day.count() > 1:
+            self.explore_day.setCurrentIndex(random.randrange(1, self.explore_day.count()))
+
+    def focus_calendar_day(self, day):
+        opened_calendar = self.explore.currentData() != "calendar"
+        self.explore.setCurrentIndex(self.explore.findData("calendar"))
+        index = self.explore_day.findData(day)
+        if index >= 0:
+            self.explore_day.setCurrentIndex(index)
+            if opened_calendar:
+                self.pages.widget(1).ensureWidgetVisible(self.explore_day, 0, 12)
 
     def refresh_dates(self):
         current = period_starts(date.today())[self.period]
@@ -1378,24 +1432,35 @@ class App(QMainWindow):
         selected = self.explore.currentData()
         self.explore.blockSignals(False)
         self.explore.setVisible(bool(sections))
-        details = (history or {}).get("combined", {}).get("days", {})
+        combined = (history or {}).get("combined", {})
+        details = combined.get("days", {})
+        calendar = combined.get("calendar", {})
         picked_day = self.explore_day.currentData()
         self.explore_day.blockSignals(True)
         self.explore_day.clear()
-        self.explore_day.addItem("All active days", "")
-        for day in sorted(details, reverse=True):
+        if selected == "calendar":
+            start = date.fromisoformat(stamp)
+            days = [(start + timedelta(days=offset)).isoformat()
+                    for offset in range((period_deadline(self.period, start) - start).days)]
+            self.explore_day.addItem("Whole period", "")
+        else:
+            days = sorted(details, reverse=True)
+            self.explore_day.addItem("All active days", "")
+        for day in days:
             self.explore_day.addItem(date.fromisoformat(day).strftime("%b %d, %Y"), day)
         self.explore_day.setCurrentIndex(max(0, self.explore_day.findData(picked_day)))
         picked_day = self.explore_day.currentData()
         self.explore_day.blockSignals(False)
-        self.explore_day.setVisible(bool(details) and selected in {"activity", "calendar", "sessions"})
+        self.explore_day.setVisible(selected == "calendar" or
+                                    (bool(details) and selected in {"activity", "sessions"}))
         self.surprise.setVisible(bool(details))
         shown = sections.values() if not selected else [sections[selected]]
         if selected == "activity" and picked_day in details:
             shown = [(date.fromisoformat(picked_day).strftime("Activity on %b %d"), details[picked_day].items(), "")]
-        if selected == "calendar" and picked_day in details:
+        if selected == "calendar" and picked_day:
             shown = [sections["calendar"], (date.fromisoformat(picked_day).strftime("Activity on %b %d"),
-                                            details[picked_day].items(), "")]
+                                            details.get(picked_day, {}).items(),
+                                            "<p>No activity recorded on this day.</p>" if picked_day not in details else "")]
         if selected == "sessions" and picked_day in details:
             shown = [sessions_card(history["combined"]["sessions"], picked_day)]
         if history or generated:
@@ -1403,7 +1468,11 @@ class App(QMainWindow):
             preview = key, history, archived, selected, picked_day, width, self.theme, comparison
             if preview != self.preview_data:
                 try:
-                    self.saved_rewind.set_image(render_rewind_image(*key, shown, archived, scale=1, width=width, theme=theme))
+                    day_regions = {}
+                    image = render_rewind_image(*key, shown, archived, scale=1, width=width, theme=theme,
+                                                calendar=calendar, calendar_hits=day_regions,
+                                                selected_day=picked_day if selected == "calendar" else None)
+                    self.saved_rewind.set_image(image, day_regions)
                     self.preview_data = preview
                 except OSError:
                     self.saved_rewind.hide()

@@ -6,14 +6,15 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
 from PySide6.QtGui import QImage, QPalette
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import app
@@ -149,11 +150,29 @@ class DashboardTests(unittest.TestCase):
                     window.dispatch.connect(lambda action, _: loop.quit() if action == "data" else None)
                     QTimer.singleShot(3500, loop.quit)
                     loop.exec()
+                    window.show_page(1)
+                    preview_label = window.saved_rewind
+
+                    def click_calendar_day(chosen):
+                        bounds, count = preview_label.day_regions[chosen]
+                        center = bounds.center()
+                        pixmap = preview_label.pixmap()
+                        point = QPoint(round(center.x() * preview_label.width() / pixmap.width()),
+                                       round(center.y() * preview_label.height() / pixmap.height()))
+                        QTest.mouseClick(preview_label, Qt.MouseButton.LeftButton, pos=point)
+                        self.assertEqual(window.explore.currentData(), "calendar")
+                        self.assertEqual(window.explore_day.currentData(), chosen)
+                        return count
+
                     for period, stamp in app.period_starts(day).items():
                         window.select_period(period)
+                        window.explore.setCurrentIndex(0)
                         self.assertEqual(window.recap_date.currentData(), stamp)
                         self.assertFalse(window.saved_rewind.isHidden())
                         self.assertFalse(window.saved_rewind.pixmap().isNull())
+                        self.assertEqual(click_calendar_day(day.isoformat()), 1)
+                        quiet_day = day + timedelta(days=1 if day.isoformat() == stamp else -1)
+                        self.assertEqual(click_calendar_day(quiet_day.isoformat()), 0)
                         report = reports / f"{period.lower()}-{stamp}.html"
                         self.assertIn("VRCX Test World", report.read_text(encoding="utf-8"))
                         app.save_report(reports, period, stamp, None, None)

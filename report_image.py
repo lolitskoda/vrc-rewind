@@ -2,7 +2,7 @@ from base64 import b64encode
 from datetime import date, timedelta
 from html import escape
 
-from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QTextDocument
 
 from history_sources import HISTORY_SOURCES, INVITE_METRICS, INVITE_TYPES
@@ -134,18 +134,19 @@ def image_markup(image, alternative):
             f'alt="{escape(alternative)}"></p>')
 
 
-def calendar_card(period, stamp, calendar, theme):
+def calendar_grid(period, stamp, calendar, theme, selected_day=None, interactive=False):
     start = date.fromisoformat(stamp)
     days = (period_deadline(period, start) - start).days
     offset = (start.weekday() + 1) % 7
     weeks = (days + offset + 6) // 7
     yearly = period == "Yearly"
-    spacing = 5 if yearly else 21
+    spacing = (6 if interactive else 5) if yearly else 21
     cols, rows = (weeks, 7) if yearly else (7, weeks)
     image = QImage(cols * spacing, rows * spacing, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
-    peak = max(calendar.values(), default=1)
+    peak = max(1, max(calendar.values(), default=0))
+    cells = {}
     for index in range(days):
         day = (start + timedelta(days=index)).isoformat()
         count = calendar.get(day, 0)
@@ -154,11 +155,24 @@ def calendar_card(period, stamp, calendar, theme):
         color = QColor(theme.emphasis if count else theme.chart_empty)
         if count:
             color.setAlpha(round(95 + 160 * (count / peak) ** 0.45))
-        painter.fillRect(QRectF(x * spacing, y * spacing, spacing - 2, spacing - 2), color)
+        square = QRectF(x * spacing, y * spacing, spacing - 2, spacing - 2)
+        painter.fillRect(square, color)
+        if selected_day == day:
+            painter.setPen(QPen(QColor(theme.text), 1))
+            painter.drawRect(square)
+        cells[day] = QRectF(x * spacing, y * spacing, spacing, spacing), count
     painter.end()
-    note = ("Each square is a day. Brighter squares show more recorded activity. "
-            "Weeks run Sunday through Saturday. Pick a date to see its totals.")
-    return "Activity calendar", (), image_markup(image, "Calendar of recorded activity") + f"<p>{note}</p>"
+    return image, cells
+
+
+def calendar_note(interactive=False):
+    action = " Click a square to see that day's totals." if interactive else ""
+    return f"<p>Each square is a day. Brighter squares show more activity. Weeks run Sunday through Saturday.{action}</p>"
+
+
+def calendar_card(period, stamp, calendar, theme):
+    image, _ = calendar_grid(period, stamp, calendar, theme)
+    return "Activity calendar", (), image_markup(image, "Calendar of recorded activity") + calendar_note()
 
 
 def combined_sections(period, stamp, summary, theme):
@@ -313,7 +327,8 @@ def paint_background(painter, image, bounds, opacity):
 
 
 def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, width=1040,
-                        theme=THEMES["purple"], background_image=""):
+                        theme=THEMES["purple"], background_image="", calendar=None, calendar_hits=None,
+                        selected_day=None):
     start = date.fromisoformat(stamp)
     end = period_deadline(period, start) - timedelta(days=1)
     sections = list(sections) or [("Saved rewind", (), archived_html or "<p>No recorded activity.</p>")]
@@ -340,12 +355,17 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
             background, accent = colors_for_title.get(title, colors[(offset + column) % len(colors)])
             if theme is not THEMES["purple"]:
                 background, accent = (theme.panel if (offset + column) % 2 == 0 else theme.alternate), theme.emphasis
+            grid = None
+            if title == "Activity calendar" and calendar_hits is not None and calendar:
+                grid = calendar_grid(period, stamp, calendar, theme, selected_day, interactive=True)
+                table = calendar_note(interactive=True)
             doc = card_document(counts, table, background, accent, card_width - 2 * padding, theme)
             x = margin + column * (card_width + gap)
-            row_cards.append((x, title, background, doc))
-        height = max(int(doc.size().height()) for _, _, _, doc in row_cards) + 84
-        cards.extend((QRectF(x, top, card_width, height), title, background, doc)
-                     for x, title, background, doc in row_cards)
+            row_cards.append((x, title, background, doc, grid))
+        height = max(int(doc.size().height()) + (grid[0].height() + 8 if grid else 0)
+                     for _, _, _, doc, grid in row_cards) + 84
+        cards.extend((QRectF(x, top, card_width, height), title, background, doc, grid)
+                     for x, title, background, doc, grid in row_cards)
         top += height + gap
     height = top + margin - gap
     background_photo = read_background(background_image) if background_image else None
@@ -391,7 +411,7 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
         painter.setPen(QColor("#e4d9ff" if theme is THEMES["purple"] else theme.text))
         painter.setFont(QFont("Segoe UI", 13))
         painter.drawText(margin + 36, int(hero.bottom()) - 44, f"{start:%b %d, %Y} – {end:%b %d, %Y}")
-        for rect, title, background, doc in cards:
+        for rect, title, background, doc, grid in cards:
             painter.setPen(QPen(QColor(theme.border), 1))
             painter.setBrush(QColor(background))
             painter.drawRoundedRect(rect, 12, 12)
@@ -399,7 +419,16 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
             painter.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
             painter.drawText(int(rect.x()) + padding, int(rect.y()) + 41, title)
             painter.save()
-            painter.translate(rect.x() + padding, rect.y() + 57)
+            x, y = rect.x() + padding, rect.y() + 57
+            painter.translate(x, y)
+            if grid:
+                grid_image, cells = grid
+                painter.drawImage(QPointF(0, 0), grid_image)
+                for day, (cell, count) in cells.items():
+                    bounds = cell.translated(x, y)
+                    calendar_hits[day] = QRectF(bounds.x() * scale, bounds.y() * scale,
+                                                bounds.width() * scale, bounds.height() * scale), count
+                painter.translate(0, grid_image.height() + 8)
             doc.drawContents(painter)
             painter.restore()
     finally:

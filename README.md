@@ -2,7 +2,7 @@
 
 VRC Rewind is a Windows tray app made with Codex. It turns local VRChat logs and companion history into a live dashboard and offline rewinds. You can export PNGs and optionally share recorded activity between your own PCs.
 
-**Current version: 2.0.1.0** · [Download Windows Setup](https://github.com/lolitskoda/vrc-rewind/releases/download/v2.0.1.0/VRCRewind-Setup.exe)
+**Current version: 2.0.1.1** · [Download Windows Setup](https://github.com/lolitskoda/vrc-rewind/releases/download/v2.0.1.1/VRCRewind-Setup.exe)
 
 ## Install and configure
 
@@ -27,7 +27,7 @@ Automatic reports use each PC’s local clock.
 
 December 2 onward still appears in live activity and weekly and monthly rewinds. Rewind catches up when it next runs if it was closed or the PC was asleep. Selecting a period opens the combined report inside **Rewinds**. **Export** saves the full report, a single section, or separate PNGs for all sections. It also saves daily counts as CSV. **Hide names and titles in PNG exports** replaces world, player, avatar, and video names with numbered labels while retaining dates and counts. Offline report copies are stored under `%LOCALAPPDATA%\VRCRewind\rewinds`.
 
-The **Activity calendar** shows which days were most active. **Sessions** groups gameplay events by day and splits sessions after gaps longer than 45 minutes. Session spans measure recorded activity. Select a date to examine its sessions. When you have history for both periods, **Compared to last week/month/year** shows what changed. An open period uses the same number of elapsed days in the previous period.
+In the full rewind or the **Activity calendar** view, hover over a square to see its date and event count, or click it to open that day's activity. **Sessions** groups gameplay events by day and splits sessions after gaps longer than 45 minutes. Session spans measure recorded activity. Select a date to examine its sessions. When you have history for both periods, **Compared to last week/month/year** shows what changed. An open period uses the same number of elapsed days in the previous period.
 
 Use **Export → PNG appearance** to preview and save custom colors or a local background image. **All PNGs** sets the defaults for every export. Choose **Full rewind only** or a section such as **Top worlds** to override those defaults. **Save all sections** applies each section's style independently. These settings affect PNGs, while the in-app rewind follows the app theme.
 
