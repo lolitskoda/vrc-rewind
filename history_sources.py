@@ -349,12 +349,15 @@ def combined_history(db, live_events, own_display_name=""):
     actual = {}
     extras = defaultdict(lambda: (Counter(), Counter(), Counter(), Counter()))
     world_time = defaultdict(Counter)
+    timed_visits = Counter()
+    longest_visits = {}
+    hours = defaultdict(Counter)
     videos = defaultdict(Counter)
     self_names = {label.strip().casefold() for label, in db.execute("SELECT DISTINCT label FROM shared_events WHERE kind='self'")}
     if own_display_name.strip():
         self_names.add(own_display_name.strip().casefold())
     metrics = {"visit": "World visits", "joined": "Player events", "left": "Player events",
-               "avatar-switch": "Avatar switches", "muted": "Mutes", "unmuted": "Unmutes",
+               "avatar-switch": "Avatar switches",
                "avatar-download": "Avatar downloads", "world-download": "World downloads",
                "avatar-download-estimate": "Avatar downloads", "world-download-estimate": "World downloads",
                "accessory-download-estimate": "Accessory downloads"}
@@ -366,17 +369,20 @@ def combined_history(db, live_events, own_display_name=""):
     for event in distinct_events(observations):
         day = event["stamp"][:10]
         kind, label = event["kind"], event["label"]
-        if kind in {"muted", "unmuted"} and not any(source.startswith("log:") for source in event["sources"]):
+        if kind in {"muted", "unmuted"}:
             continue
         if kind in {"joined", "left"} and (label.strip().casefold() in self_names or event["identity"] in self_ids):
             continue
         counts, worlds = actual.setdefault(day, (Counter(), Counter()))
         people, avatars, own_avatars, downloads = extras[day]
         counts[metrics.get(kind, kind)] += 1
+        hours[day][event["time"].hour] += 1
         if kind == "visit" and label:
             worlds[label] += 1
             if event["amount"] > 1:
                 world_time[day][label] += event["amount"]
+                timed_visits[day] += 1
+                longest_visits[day] = max(longest_visits.get(day, (0, "")), (event["amount"], label))
         elif kind == "joined" and label:
             people[label] += 1
         elif kind == "avatar-switch" and label:
@@ -394,6 +400,9 @@ def combined_history(db, live_events, own_display_name=""):
     periods = {}
     period_world_time = defaultdict(Counter)
     period_videos = defaultdict(Counter)
+    period_hours = defaultdict(Counter)
+    period_timed_visits = Counter()
+    period_longest_visits = {}
     for day, (counts, worlds) in days.items():
         counts["World visits"] = max(counts.get("World visits", 0), worlds.total())
         for key in recap_periods(date.fromisoformat(day)):
@@ -407,12 +416,18 @@ def combined_history(db, live_events, own_display_name=""):
             details[day] = dict(counts)
             period_world_time[key].update(world_time[day])
             period_videos[key].update(videos[day])
+            period_hours[key].update(hours[day])
+            period_timed_visits[key] += timed_visits[day]
+            period_longest_visits[key] = max(period_longest_visits.get(key, (0, "")), longest_visits.get(day, (0, "")))
     lifetime, worn = avatar_rankings(db, self_ids)
     result = {
         key: {"combined": {"counts": {**counts, "Active days": len(calendar)},
                             "worlds": worlds.most_common(20), "calendar": calendar, "people": people.most_common(10),
                             "avatars": avatars.most_common(10), "own_avatars": own_avatars.most_common(10),
-                            "downloads": dict(downloads), "days": details}}
+                            "downloads": dict(downloads), "days": details,
+                            "unique_worlds": len(worlds), "revisited_worlds": sum(count > 1 for count in worlds.values()),
+                            "unique_people": len(people), "encounters": people.total(),
+                            "repeat_encounters": sum(count > 1 for count in people.values())}}
         for key, (counts, worlds, calendar, people, avatars, own_avatars, downloads, details) in periods.items()
     }
     keys = worn.keys() | result.keys()
@@ -428,4 +443,8 @@ def combined_history(db, live_events, own_display_name=""):
         summary["combined"]["world_time"] = period_world_time[key].most_common(10)
         summary["combined"]["world_time_total"] = period_world_time[key].total()
         summary["combined"]["videos"] = period_videos[key].most_common(10)
+        summary["combined"]["unique_videos"] = len(period_videos[key])
+        summary["combined"]["busiest_hour"] = next(iter(period_hours[key].most_common(1)), None)
+        summary["combined"]["timed_visits"] = period_timed_visits[key]
+        summary["combined"]["longest_visit"] = period_longest_visits.get(key, (0, ""))
     return result

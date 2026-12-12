@@ -17,7 +17,6 @@ STAMP = re.compile(r"^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\s+\w+\s+-\s+\[(Beh
 WORLD = re.compile(r"Joining (wrld_[\w-]+)(?::(\d+))?")
 PERSON = re.compile(r"OnPlayer(Joined|Left) (.+?)(?: \((usr_[\w-]+)\))?$")
 AVATAR = re.compile(r"Switching (.+) to avatar (.+)")
-VOICE = re.compile(r"OnPlayer(Muted|Unmuted) (.+?)(?: \((usr_[\w-]+)\))?$")
 DOWNLOAD = re.compile(r"Downloaded (avatar|world) (.+?) \(([0-9]+) bytes\)", re.IGNORECASE)
 BUNDLE_DOWNLOAD = re.compile(
     r"^(\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})\s+\w+\s+-\s+"
@@ -236,8 +235,6 @@ def private_activity(line):
         return None
     if avatar := AVATAR.fullmatch(message):
         return stamp, "avatar-switch", "", avatar[2], avatar[1], 1
-    if voice := VOICE.fullmatch(message):
-        return stamp, voice[1].lower(), voice[3] or "", voice[2], "", 1
     if download := DOWNLOAD.fullmatch(message):
         amount = int(download[3])
         if 0 < amount <= 2**40:

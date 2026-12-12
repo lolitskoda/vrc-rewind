@@ -131,6 +131,9 @@ class DashboardTests(unittest.TestCase):
                         content = report.read_text(encoding="utf-8")
                         self.assertIn("VRCX-0 Test World", content)
                     key = "Yearly", app.period_starts(day)["Yearly"]
+                    window.theme_choice.setCurrentIndex(window.theme_choice.findData("ocean"))
+                    preview = window.saved_rewind.pixmap().toImage()
+                    self.assertEqual(preview.pixelColor(0, 0).name(), app.THEMES["ocean"].surface)
                     self.assertEqual(window.history[key]["combined"]["counts"]["World visits"], 2)
                     sections = app.image_sections(*key, None, window.history[key])
                     with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(root / "full.png"), "")):
@@ -139,6 +142,7 @@ class DashboardTests(unittest.TestCase):
                         window.download_menu.actions()[1].menu().actions()[0].trigger()
                     full = QImage(str(root / "full.png"))
                     self.assertFalse(full.isNull())
+                    self.assertEqual(full.pixelColor(0, 0).name(), app.THEMES["ocean"].surface)
                     for source in ("activity", "worlds"):
                         image = QImage(str(root / f"VRC-Rewind-yearly-{key[1]}-{source}.png"))
                         self.assertFalse(image.isNull())
@@ -274,8 +278,8 @@ class DashboardTests(unittest.TestCase):
                     window.deleteLater()
                 reopened = app.App(self.qt)
                 try:
-                    self.assertEqual(reopened.theme, "blinding")
-                    self.assertEqual(reopened.theme_choice.currentData(), "blinding")
+                    self.assertEqual(reopened.theme, next(reversed(app.THEMES)))
+                    self.assertEqual(reopened.theme_choice.currentData(), reopened.theme)
                 finally:
                     reopened.quit()
                     reopened.deleteLater()

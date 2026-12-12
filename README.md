@@ -13,7 +13,7 @@ If you have v0.3.0 through v1.0.1, leave automatic updates on or choose **Check 
 
 ## Live activity and rewinds
 
-The dashboard shows world visits, players seen, and recent activity. Rewind reads the logs already on disk and remembers its position as VRChat adds new lines. Choose **Purple**, **Black and Red**, **Frosty**, or **Blinding** under **Settings → Appearance**. The theme applies to the desktop app. The HTML reports have their own styling.
+The dashboard shows world visits, players seen, and recent activity. Rewind reads the logs already on disk and remembers its position as VRChat adds new lines. Choose **Purple**, **Black and Red**, **Frosty**, **Blinding**, **Ocean**, **Forest**, or **Sunset** under **Settings → Appearance**. The theme applies to the app, the in-app rewind, and both full and individual PNG exports.
 
 Automatic reports use each PC’s local clock.
 
@@ -31,7 +31,7 @@ Weekly, Monthly, and Yearly use the same responsive card layout. Use the section
 
 Rewind imports companion history on first use and rescans each source weekly. It opens sources read-only and saves event records in its local activity database. Matching events from different sources within five seconds are treated as one observation when the IDs or names match and any known instance IDs agree. Other sessions and source-only events remain available. A match can fill in a missing world or player name. Older summaries remain available where the original event history cannot be reimported.
 
-Rewinds show cards with recorded data. The World time and Videos cards use visit durations and video plays from the companion history when available. People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Mute and unmute counts use VRChat logs. Download bytes reflect reported completed transfers.
+Rewinds show cards with recorded data. The panels include the busiest local hour, activity streaks, weekend activity, worlds revisited, longest and average timed visits, repeat encounters, and unique named videos where the data supports them. People are ranked by recorded encounters, excluding your own account. If your available logs do not identify you, enter your VRChat display name in Settings. The Avatars card shows recorded switches, VRCX lifetime wear totals, and period-specific wear when the companion database includes dated wear sessions. Download bytes reflect reported completed transfers.
 
 VRCX and VRCX-0 have been verified with real databases. Other companion sources are marked **Not tested** in Settings until they can be checked against real databases.
 

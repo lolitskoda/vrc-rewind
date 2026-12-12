@@ -53,6 +53,24 @@ THEMES = {
         hover="#f6f6f7", selected="#eeeef0", accent="#ffffff", accent_hover="#f6f6f7", on_accent="#4b4e54", emphasis="#4b4e54",
         hero_start="#ffffff", hero_end="#ffffff", chart_empty="#e4e5e7",
     ),
+    "ocean": Theme(
+        name="Ocean", text="#e5f6ff", muted="#a5c6d5", surface="#0c1821", rail="#101e29",
+        panel="#132734", input="#0e202b", alternate="#19313f", border="#315567", control="#1f3b4b",
+        hover="#285263", selected="#316477", accent="#7be0e4", accent_hover="#a5f4f1", on_accent="#102731",
+        emphasis="#95edf0", hero_start="#124a64", hero_end="#112634", chart_empty="#315567",
+    ),
+    "forest": Theme(
+        name="Forest", text="#eff8e8", muted="#b4c4a9", surface="#111b14", rail="#172219",
+        panel="#1c2b20", input="#17251b", alternate="#25382a", border="#455b43", control="#2f4533",
+        hover="#405b3e", selected="#496942", accent="#bde695", accent_hover="#d5f2ba", on_accent="#213012",
+        emphasis="#c7eb9e", hero_start="#365b3e", hero_end="#1a2e24", chart_empty="#455b43",
+    ),
+    "sunset": Theme(
+        name="Sunset", text="#fff0e7", muted="#d8b2a7", surface="#21151c", rail="#291a23",
+        panel="#36222a", input="#291a21", alternate="#402a33", border="#6b4652", control="#52333f",
+        hover="#683e4d", selected="#754754", accent="#ffbe94", accent_hover="#ffd6b7", on_accent="#381c18",
+        emphasis="#ffc69d", hero_start="#743a4d", hero_end="#382336", chart_empty="#6b4652",
+    ),
 }
 
 

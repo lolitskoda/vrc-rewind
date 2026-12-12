@@ -8,9 +8,10 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, 
 from history_sources import HISTORY_SOURCES
 from recap_schedule import period_deadline
 from report import activity_bins, world_table
+from themes import THEMES
 
 
-def image_sections(period, stamp, live, history):
+def image_sections(period, stamp, live, history, theme=THEMES["purple"]):
     sections = {}
     if live is not None:
         visits, worlds, players, days, top_worlds, calendar = live
@@ -23,7 +24,7 @@ def image_sections(period, stamp, live, history):
         sections["worlds"] = ("Worlds from VRChat logs", (), world_table(top_worlds))
     for key, summary in (history or {}).items():
         if key == "combined":
-            sections.update(combined_sections(period, stamp, summary))
+            sections.update(combined_sections(period, stamp, summary, theme))
             continue
         table = world_table(summary["worlds"]) if summary["worlds"] else ""
         sections[key] = (f"{HISTORY_SOURCES[key].name} history", summary["counts"].items(), table)
@@ -47,7 +48,7 @@ def format_duration(milliseconds):
     return f"{hours:,}h {minutes:02d}m" if hours else f"{minutes}m" if minutes else "<1m"
 
 
-def activity_chart(bins):
+def activity_chart(bins, theme):
     peak = max((count for _, count in bins), default=0)
     if not peak:
         return ""
@@ -58,7 +59,7 @@ def activity_chart(bins):
     for index, (_, count) in enumerate(bins):
         height = 74 * count / peak
         painter.fillRect(QRectF(index * width, 76 - height, max(2, width - 3), max(2, height)),
-                         QColor("#c4e884" if count else "#52635b"))
+                         QColor(("#c4e884" if theme is THEMES["purple"] else theme.emphasis) if count else theme.chart_empty))
     painter.end()
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -67,7 +68,7 @@ def activity_chart(bins):
     return f'<p><img src="data:image/png;base64,{payload}" width="300" height="82" alt="Activity over time"></p>'
 
 
-def combined_sections(period, stamp, summary):
+def combined_sections(period, stamp, summary, theme):
     counts = summary["counts"]
     calendar = summary["calendar"]
     people, avatars = summary["people"], summary["avatars"]
@@ -82,6 +83,9 @@ def combined_sections(period, stamp, summary):
             longest = max(longest, streak)
             previous = day
         highlights.append(("Longest activity streak", f"{longest:,} {'day' if longest == 1 else 'days'}"))
+    if busiest_hour := summary.get("busiest_hour"):
+        hour, events = busiest_hour
+        highlights.append(("Busiest hour (local time)", f"{hour:02d}:00 · {events:,} events"))
     if summary["worlds"]:
         highlights.append(("Most visited world", summary["worlds"][0][0]))
     if people:
@@ -92,6 +96,9 @@ def combined_sections(period, stamp, summary):
         highlights.append(("Most played video", videos[0][0]))
     if world_time:
         highlights.append(("Most time spent in a world", world_time[0][0]))
+    longest_visit, longest_world = summary.get("longest_visit", (0, ""))
+    if longest_visit:
+        highlights.append(("Longest recorded visit", f"{longest_world} · {format_duration(longest_visit)}"))
     wear = summary.get("avatar_wear", ())
     lifetime = summary.get("avatar_lifetime", ())
     if wear:
@@ -105,24 +112,39 @@ def combined_sections(period, stamp, summary):
     bins = activity_bins(period, date.fromisoformat(stamp), calendar)
     busiest_bins = sorted(((day, count) for day, count in bins if count), key=lambda row: (-row[1], row[0]))[:7]
     activity = {key: value for key, value in counts.items()
-                if key not in {"Mutes", "Unmutes", "Avatar switches", "Avatar downloads", "World downloads",
+                if key not in {"Avatar switches", "Avatar downloads", "World downloads",
                                "Accessory downloads"}}
+    if calendar:
+        weekend_days = sum(date.fromisoformat(day).weekday() >= 5 for day in calendar)
+        activity["Active weekend days"] = weekend_days
     interval = "day" if period != "Yearly" else "week"
     if activity or busiest_bins:
-        sections["activity"] = ("Activity", activity.items(), activity_chart(bins) + (
+        sections["activity"] = ("Activity", activity.items(), activity_chart(bins, theme) + (
             ranked_table(busiest_bins, f"Busiest {interval}s", "Events") if busiest_bins else ""
         ))
     if summary["worlds"]:
-        sections["worlds"] = ("Top worlds", (), world_table(summary["worlds"]))
+        world_counts = [("Unique worlds", summary.get("unique_worlds", len(summary["worlds"]))),
+                        ("Worlds revisited", summary.get("revisited_worlds", 0))]
+        sections["worlds"] = ("Top worlds", world_counts, world_table(summary["worlds"]))
     if summary.get("world_time_total"):
         total = escape(format_duration(summary["world_time_total"]))
-        sections["world-time"] = ("Time in worlds", (), f"<p><b>{total}</b> recorded in worlds</p>"
+        timed = summary.get("timed_visits", 0)
+        average = (f"<p>Average recorded visit: <b>{escape(format_duration(summary['world_time_total'] // timed))}</b></p>"
+                   if timed else "")
+        sections["world-time"] = ("Time in worlds", [("Visits with a recorded duration", timed)],
+                                  f"<p><b>{total}</b> recorded in worlds</p>" + average
                                   + duration_table(world_time, "World", "Time spent"))
     if people:
-        sections["people"] = ("People", (), ranked_table(people, "Most seen", "Encounters"))
+        people_counts = [("People seen", summary.get("unique_people", len(people))),
+                         ("Encounters", summary.get("encounters", sum(count for _, count in people))),
+                         ("People seen more than once", summary.get("repeat_encounters", 0))]
+        sections["people"] = ("People", people_counts, ranked_table(people, "Most seen", "Encounters"))
     if videos or counts.get("Video events"):
         video_table = ranked_table(videos, "Most played", "Plays") if videos else ""
-        sections["videos"] = ("Videos", [("Video plays", counts.get("Video events", 0))], video_table)
+        metrics = [("Video plays", counts.get("Video events", 0))]
+        if videos:
+            metrics.append(("Unique named videos", summary.get("unique_videos", len(videos))))
+        sections["videos"] = ("Videos", metrics, video_table)
     own = summary["own_avatars"]
     avatar_table = duration_table(wear, "This period", "Time worn") if wear else ""
     if lifetime:
@@ -133,9 +155,6 @@ def combined_sections(period, stamp, summary):
         avatar_table += ranked_table(avatars, "Avatar seen", "Switches")
     if avatar_table:
         sections["avatars"] = ("Avatars", (), avatar_table)
-    voice = [(kind, counts[kind]) for kind in ("Mutes", "Unmutes") if kind in counts]
-    if voice:
-        sections["voice"] = ("Voice", voice, "")
     sizes = summary["downloads"]
     download_rows = []
     for label, kind in (("Avatars", "avatar-download"), ("Worlds", "world-download"), ("Accessories", "accessory-download")):
@@ -150,19 +169,21 @@ def combined_sections(period, stamp, summary):
         else:
             download_rows.append(f"<p><b>Total recorded</b><br>{total:,} bytes</p>")
         download_table = "".join(download_rows)
-        sections["downloads"] = ("Downloads", (), download_table)
+        transfers = [(label, counts[label]) for label in ("Avatar downloads", "World downloads", "Accessory downloads")
+                     if label in counts]
+        sections["downloads"] = ("Downloads", transfers, download_table)
     return sections
 
 
-def card_document(counts, table, background, accent, width):
+def card_document(counts, table, background, accent, width, theme):
     doc = QTextDocument()
     doc.setDocumentMargin(0)
     doc.setDefaultFont(QFont("Segoe UI", 11))
     doc.setDefaultStyleSheet(f"""
-        body {{ color: #f7f4ff; }}
-        p {{ color: #ded8eb; }}
+        body {{ color: {theme.text}; }}
+        p {{ color: {theme.muted}; }}
         td, th {{ padding: 5px 9px; }}
-        th {{ background-color: {QColor(background).lighter(125).name()}; }}
+        th {{ background-color: {QColor(background).lighter(125).name() if theme is THEMES["purple"] else theme.control}; }}
     """)
     values = [(name, f"{count:,}") for name, count in counts]
     font = QFont("Segoe UI", 23, QFont.Weight.Bold)
@@ -178,7 +199,7 @@ def card_document(counts, table, background, accent, width):
     return doc
 
 
-def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, width=1040):
+def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, width=1040, theme=THEMES["purple"]):
     start = date.fromisoformat(stamp)
     end = period_deadline(period, start) - timedelta(days=1)
     sections = list(sections) or [("Saved rewind", (), archived_html or "<p>No recorded activity.</p>")]
@@ -203,7 +224,9 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
                                 "Worlds from VRChat logs": ("#392732", "#ffa994"),
                                 "Top worlds": ("#392732", "#ffa994")}
             background, accent = colors_for_title.get(title, colors[(offset + column) % len(colors)])
-            doc = card_document(counts, table, background, accent, card_width - 2 * padding)
+            if theme is not THEMES["purple"]:
+                background, accent = (theme.panel if (offset + column) % 2 == 0 else theme.alternate), theme.emphasis
+            doc = card_document(counts, table, background, accent, card_width - 2 * padding, theme)
             x = margin + column * (card_width + gap)
             row_cards.append((x, title, background, doc))
         height = max(int(doc.size().height()) for _, _, _, doc in row_cards) + 84
@@ -213,43 +236,46 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
     image = QImage(scale * width, scale * (top + margin - gap), QImage.Format.Format_RGB32)
     if image.isNull():
         raise OSError("Could not allocate the rewind image.")
-    image.fill(QColor("#11121a"))
+    image.fill(QColor("#11121a" if theme is THEMES["purple"] else theme.surface))
     painter = QPainter(image)
     try:
         painter.scale(scale, scale)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QColor("#f7f4ff"))
+        painter.setPen(QColor(theme.text))
         painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
         painter.drawText(margin, 30, "VRC REWIND")
         hero = QRectF(margin, 52, usable, hero_height)
         clip = QPainterPath()
         clip.addRoundedRect(hero, 14, 14)
         gradient = QLinearGradient(hero.topLeft(), hero.bottomRight())
-        gradient.setColorAt(0, QColor("#3b1e71"))
-        gradient.setColorAt(0.6, QColor("#28214e"))
-        gradient.setColorAt(1, QColor("#1a1d34"))
+        gradient.setColorAt(0, QColor("#3b1e71" if theme is THEMES["purple"] else theme.hero_start))
+        if theme is THEMES["purple"]:
+            gradient.setColorAt(0.6, QColor("#28214e"))
+        gradient.setColorAt(1, QColor("#1a1d34" if theme is THEMES["purple"] else theme.hero_end))
         painter.fillPath(clip, gradient)
         painter.save()
         painter.setClipPath(clip)
         painter.translate(hero.right() - 120, hero.center().y())
         painter.rotate(-21)
-        painter.setPen(QPen(QColor(169, 158, 255, 68), 1.4))
+        rings = QColor("#a99eff" if theme is THEMES["purple"] else theme.emphasis)
+        rings.setAlpha(68 if theme is THEMES["purple"] else 46)
+        painter.setPen(QPen(rings, 1.4))
         for radius in range(22, 390, 18):
             painter.drawEllipse(QRectF(-radius, -radius * 0.65, radius * 2, radius * 1.3))
         painter.restore()
-        painter.setPen(QColor("#f7f4ff"))
+        painter.setPen(QColor(theme.text))
         painter.setFont(QFont("Segoe UI", 50 if columns == 2 else 37, QFont.Weight.Black))
         painter.drawText(QRectF(margin + 34, 88 if columns == 1 else 108, usable - 68, 160),
                          Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
                          f"Your {dict(Weekly='week', Monthly='month', Yearly='year')[period]}\nin VRChat")
-        painter.setPen(QColor("#e4d9ff"))
+        painter.setPen(QColor("#e4d9ff" if theme is THEMES["purple"] else theme.text))
         painter.setFont(QFont("Segoe UI", 13))
         painter.drawText(margin + 36, int(hero.bottom()) - 44, f"{start:%b %d, %Y} – {end:%b %d, %Y}")
         for rect, title, background, doc in cards:
-            painter.setPen(QPen(QColor("#444052"), 1))
+            painter.setPen(QPen(QColor(theme.border), 1))
             painter.setBrush(QColor(background))
             painter.drawRoundedRect(rect, 12, 12)
-            painter.setPen(QColor("#f7f4ff"))
+            painter.setPen(QColor(theme.text))
             painter.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
             painter.drawText(int(rect.x()) + padding, int(rect.y()) + 41, title)
             painter.save()
@@ -261,7 +287,7 @@ def render_rewind_image(period, stamp, sections, archived_html="", *, scale=2, w
     return image
 
 
-def save_rewind_image(path, period, stamp, sections, archived_html=""):
-    image = render_rewind_image(period, stamp, sections, archived_html)
+def save_rewind_image(path, period, stamp, sections, archived_html="", *, theme=THEMES["purple"]):
+    image = render_rewind_image(period, stamp, sections, archived_html, theme=theme)
     if not image.save(str(path), "PNG"):
         raise OSError(f"Could not save {path.name}.")

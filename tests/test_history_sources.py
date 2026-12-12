@@ -81,7 +81,8 @@ class HistorySourcesTests(unittest.TestCase):
             self.assertEqual(report["worlds"], [("Example", 3), ("Companion-only world", 1)])
             self.assertEqual(report["people"], [("Another Person", 1)])
             self.assertEqual(report["own_avatars"], [("Fox", 1)])
-            self.assertEqual((report["counts"]["Mutes"], report["counts"]["Unmutes"]), (1, 1))
+            self.assertNotIn("Mutes", report["counts"])
+            self.assertNotIn("Unmutes", report["counts"])
             self.assertEqual(report["downloads"], {"avatar-download": 1048576, "world-download": 524288})
 
     def test_people_ranking_excludes_the_local_player_and_their_old_name(self):

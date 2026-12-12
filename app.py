@@ -38,7 +38,7 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 2, 1)
+VERSION = (1, 3, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
@@ -633,6 +633,7 @@ class App(QMainWindow):
             return
         self.theme = selected
         apply_theme(self.qt_app, THEMES[selected])
+        self.render_archive()
         if self.config:
             try:
                 self.write_config(dict(self.config, theme=selected))
@@ -1114,7 +1115,8 @@ class App(QMainWindow):
                 archived = saved_html.partition("<main>")[2].partition("</main>")[0]
             except (OSError, UnicodeError):
                 pass
-        sections = image_sections(*key, None, history)
+        theme = THEMES[self.theme]
+        sections = image_sections(*key, None, history, theme)
         selected = self.explore.currentData()
         self.explore.blockSignals(True)
         self.explore.clear()
@@ -1142,10 +1144,10 @@ class App(QMainWindow):
             shown = [(date.fromisoformat(picked_day).strftime("Activity on %b %d"), details[picked_day].items(), "")]
         if history or generated:
             width = max(440, (self.saved_rewind.width() // 16) * 16)
-            preview = key, history, archived, selected, picked_day, width
+            preview = key, history, archived, selected, picked_day, width, self.theme
             if preview != self.preview_data:
                 try:
-                    self.saved_rewind.set_image(render_rewind_image(*key, shown, archived, scale=1, width=width))
+                    self.saved_rewind.set_image(render_rewind_image(*key, shown, archived, scale=1, width=width, theme=theme))
                     self.preview_data = preview
                 except OSError:
                     self.saved_rewind.hide()
@@ -1168,7 +1170,7 @@ class App(QMainWindow):
                         path = Path(folder) / f"{basename}-{name}.png"
                         if path.exists() and QMessageBox.question(self, "Replace image", f"Replace {path.name}?") != QMessageBox.StandardButton.Yes:
                             continue
-                        save_rewind_image(path, *key, [section])
+                        save_rewind_image(path, *key, [section], theme=THEMES[self.theme])
             else:
                 filename = f"{basename}-{suffix}.png" if suffix else f"{basename}.png"
                 selected, _ = QFileDialog.getSaveFileName(self, "Save rewind image", filename, "PNG image (*.png)")
@@ -1176,7 +1178,7 @@ class App(QMainWindow):
                     path = Path(selected)
                     if path.suffix.lower() != ".png":
                         path = path.with_suffix(".png")
-                    save_rewind_image(path, *key, sections.values(), archived)
+                    save_rewind_image(path, *key, sections.values(), archived, theme=THEMES[self.theme])
         except OSError as error:
             QMessageBox.warning(self, "Could not save rewind image", str(error))
 
