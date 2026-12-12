@@ -91,7 +91,11 @@ If Rewind is running from an older portable copy with no registered installation
 
 On Windows with Python 3.11, run `python -m pip install -r requirements.txt` and then `./build.ps1`. The build puts the application binary at `dist/VRCRewind.exe`. Compile `setup.iss` with Inno Setup to produce `dist/VRCRewind-Setup.exe`.
 
-Versions use **major.minor.patch**. Increment major for breaking changes, minor for new features, or patch for bug fixes. To publish a release, update `VERSION` in `app.py` and push to `main`. The workflow publishes Windows Setup and the two compatibility files old updaters request by name. It also updates the Setup checksum manifest on the `release-updates` branch.
+Visible versions use **big revision · optimization revision · feature revision · bug-fix count**. A big revision starts fresh counters. An optimization revision resets the feature and fix counters. Feature changes increment the third number and keep the current fix count. Bug fixes increment the fourth number. A release that includes features and fixes can increment both.
+
+The initial four-part version is **1.1.5.14**. The fix count is seeded from 14 distinct corrections shipped since 1.0.0, including six update, installer, and sync corrections; three rewind discovery and saved-report fixes; and five event deduplication, layout, people ranking, avatar import, and download parsing fixes.
+
+For a release, update `VERSION` and advance the separate three-part `UPDATE_VERSION` in `app.py`, then push to `main`. GitHub uses the four-part version as its release title and the three-part tag for downloads and update ordering. This keeps existing updaters working through the change. The workflow also builds Windows Setup with the visible version and publishes the checksum manifest on the `release-updates` branch.
 
 ## Test and benchmark
 

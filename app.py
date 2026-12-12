@@ -39,12 +39,14 @@ from report import save_report
 from report_image import image_sections, render_rewind_image, save_rewind_image
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (1, 5, 0)
+VERSION = (1, 1, 5, 14)
+UPDATE_VERSION = (1, 6, 0)
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/release-updates/rewind-update.json"
 RELEASE_API = f"https://api.github.com/repos/{REPO}/releases"
 VERSION_TAG = "v" + ".".join(map(str, VERSION))
+UPDATE_TAG = "v" + ".".join(map(str, UPDATE_VERSION))
 DATA = Path(os.getenv("VRC_REWIND_DATA") or Path(os.environ["LOCALAPPDATA"]) / "VRCRewind")
 CONFIG = DATA / "settings.json"
 REPORTS = DATA / "rewinds"
@@ -155,6 +157,14 @@ def release_manifest(tag=None, fresh=False):
         except (OSError, ValueError) as error:
             failures.append(error)
     raise failures[-1] from failures[0]
+
+
+def release_display_version(manifest):
+    for field in ("display_version", "name"):
+        version = manifest.get(field)
+        if isinstance(version, str) and re.fullmatch(r"v\d+\.\d+\.\d+\.\d+", version):
+            return version
+    return manifest["tag_name"]
 
 
 def asset_details(release, tag, name):
@@ -473,7 +483,7 @@ class App(QMainWindow):
         self.ui_ready = True
         self.make_ui()
         if self.setup_update:
-            self.update_label.setText(f"Install {self.setup_update[0]} with Setup")
+            self.update_label.setText(f"Install {release_display_version(self.setup_update[1])} with Setup")
         for action, value in self.pending_view.values():
             self.handle_message(action, value)
         self.pending_view.clear()
@@ -927,9 +937,10 @@ class App(QMainWindow):
             if not all_users and Path(sys.executable) in installation_paths(winreg.HKEY_CURRENT_USER):
                 self.check_updates(True)
                 return
-            prompt = f"{tag} is ready. Continue to Windows Setup?"
+            display = release_display_version(release)
+            prompt = f"{display} is ready. Continue to Windows Setup?"
             if all_users:
-                prompt = f"{tag} is ready. Updating for all users requires administrator approval. Continue to Windows Setup?"
+                prompt = f"{display} is ready. Updating for all users requires administrator approval. Continue to Windows Setup?"
             response = QMessageBox.question(self, "Update VRC Rewind", prompt)
             if response == QMessageBox.StandardButton.Yes:
                 self.download_setup(tag, release, all_users=all_users)
@@ -1335,14 +1346,15 @@ class App(QMainWindow):
                     self.update_label.setText(f"Download {value} on GitHub")
         elif action == "setup-update":
             tag, manifest, manual, all_users = value
+            display = release_display_version(manifest)
             already_available = self.setup_update and self.setup_update[0] == tag
             self.setup_update = tag, manifest, all_users
             if self.ui_ready:
-                self.update_label.setText(f"Install {tag} with Setup")
+                self.update_label.setText(f"Install {display} with Setup")
             if manual:
                 self.open_update()
             elif not already_available:
-                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} with Windows Setup.")
+                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {display} with Windows Setup.")
         elif action == "notice":
             QMessageBox.information(self, "VRC Rewind", value)
         elif action == "update-failed":
@@ -1383,8 +1395,9 @@ class App(QMainWindow):
                 tag = release.get("tag_name", "")
                 match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
                 version = tuple(map(int, match.groups())) if match else ()
-                if version > VERSION:
-                    self.dispatch.emit("update", tag)
+                if version > UPDATE_VERSION:
+                    display = release_display_version(release)
+                    self.dispatch.emit("update", display)
                     if getattr(sys, "frozen", False):
                         all_users = machine_install()
                         registered_for_user = Path(sys.executable) in installation_paths(winreg.HKEY_CURRENT_USER)
@@ -1392,7 +1405,7 @@ class App(QMainWindow):
                                         and claim_daily_update(DATA / "last-auto-update", date.today()))
                         if registered_for_user and not all_users and (manual or auto_install):
                             staged = stage_setup(release, tag)
-                            self.dispatch.emit("install", (tag, staged, manual))
+                            self.dispatch.emit("install", (display, staged, manual))
                         else:
                             self.dispatch.emit("setup-update", (tag, release, manual, all_users))
                 elif manual:
