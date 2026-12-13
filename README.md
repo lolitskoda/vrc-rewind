@@ -107,7 +107,7 @@ For a release, update `VERSION` in `app.py` and push to `main`. GitHub release t
 
 Only releases ending in `.0.0` advance the `optimization-updates` feed.
 
-GitHub's **Latest** badge marks the current four-part release. Its compatibility manifest and the legacy `release-updates` feed both point to the **v1.6.1** bridge, which installs the same app as **v1.1.5.15** and can discover four-part releases. Builds that only show update notices or require a three-part tag from GitHub's Latest API, including v0.1.0, v0.2.0, and v0.3.0, need a one-time run of the current Windows Setup.
+GitHub's **Latest** badge marks the current four-part release. Its compatibility manifest and the legacy `release-updates` feed both point to the **v1.6.1** bridge, which installs the same app as **v1.1.5.15** and can discover four-part releases. Versions v0.1.0 through v0.3.1 need a one-time run of the current Windows Setup.
 
 ## Test and benchmark
 
