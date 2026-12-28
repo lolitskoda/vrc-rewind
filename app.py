@@ -40,7 +40,8 @@ from report import save_daily_csv, save_report
 from report_image import hidden_names, image_sections, render_rewind_image, save_rewind_image, sessions_card
 from themes import THEMES, apply_theme, theme_key
 
-VERSION = (2, 0, 1, 1)
+VERSION = (2, 0, 2, 0)
+REWIND_PERIODS = ("Weekly", "Monthly", "Yearly")
 REPO = "lolitskoda/vrc-rewind"
 RELEASES = f"https://github.com/{REPO}/releases"
 UPDATE_MANIFEST = f"https://raw.githubusercontent.com/{REPO}/version-updates/rewind-update.json"
@@ -454,6 +455,7 @@ class App(QMainWindow):
         self.preview_data = None
         self.ui_ready = False
         self.pending_view = {}
+        self.tray_rewind = None
         try:
             self.config = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -485,11 +487,11 @@ class App(QMainWindow):
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
         self.tray.setContextMenu(menu)
-        self.tray.messageClicked.connect(lambda: self.show_page(2, True))
+        self.tray.messageClicked.connect(self.open_tray_message)
         self.tray.activated.connect(self.tray_activated)
         self.tray.show()
         if "--update-failed" in sys.argv:
-            self.tray.showMessage("Rewind update did not finish",
+            self.show_tray_message("Rewind update did not finish",
                                   "Quit Rewind from the tray before retrying Setup. The installer log is in the setup folder.")
         if not self.config:
             self.show_page(2)
@@ -726,6 +728,14 @@ class App(QMainWindow):
         update_hint = label("Optimization-only receives the next optimization build, including the changes it bundles.", "muted")
         update_hint.setWordWrap(True)
         behavior.addWidget(update_hint)
+        notifications = panel(content, "Rewind notifications")
+        self.rewind_notification_checks = {}
+        enabled = self.config.get("rewind_notifications", {})
+        for period in REWIND_PERIODS:
+            checkbox = QCheckBox(f"Notify me when my {period.lower()} rewind is ready")
+            checkbox.setChecked(enabled.get(period, True))
+            notifications.addWidget(checkbox)
+            self.rewind_notification_checks[period] = checkbox
         appearance = panel(content, "Appearance")
         self.theme_choice = QComboBox()
         for key, theme in THEMES.items():
@@ -947,7 +957,7 @@ class App(QMainWindow):
         if not manual and (not self.config or self.config.get("keep_portable") or self.setup_prompted):
             return
         if not self.isVisible():
-            self.tray.showMessage("Windows Setup is available",
+            self.show_tray_message("Windows Setup is available",
                                   "Open VRC Rewind to install it for your Windows account or stay portable.")
             return
         self.setup_prompted = True
@@ -1056,7 +1066,7 @@ class App(QMainWindow):
             return
         self.setup_downloading = True
         self.status.setText("Downloading and verifying Windows Setup…")
-        self.tray.showMessage("VRC Rewind", "Downloading and verifying Windows Setup.")
+        self.show_tray_message("VRC Rewind", "Downloading and verifying Windows Setup.")
 
         def download():
             try:
@@ -1112,6 +1122,19 @@ class App(QMainWindow):
         if selected:
             field.setText(selected)
 
+    def show_tray_message(self, title, body, rewind=None):
+        self.tray_rewind = rewind
+        self.tray.showMessage(title, body)
+
+    def open_tray_message(self):
+        if self.tray_rewind is None:
+            self.show_page(2, True)
+            return
+        period, stamp = self.tray_rewind
+        self.show_page(1, True)
+        self.rewind_selections[period] = stamp
+        self.select_period(period)
+
     def save(self):
         logs = Path(self.logs.text().strip() or DEFAULT_LOGS)
         if not logs.is_dir() and logs != DEFAULT_LOGS:
@@ -1132,6 +1155,8 @@ class App(QMainWindow):
         prior_channel = update_channel(self.config)
         config = dict(self.config, logs=str(logs), vrcx=databases["vrcx"], history_sources=databases, startup=self.startup.isChecked(),
                       updates=self.updates.isChecked(), update_channel=self.update_channel_choice.currentData(),
+                      rewind_notifications={period: check.isChecked()
+                                            for period, check in self.rewind_notification_checks.items()},
                       theme=self.theme, own_display_name=self.own_name.text().strip())
         try:
             if not os.getenv("VRC_REWIND_DATA"):
@@ -1241,22 +1266,35 @@ class App(QMainWindow):
                         last_private = private
                         requested = self.rewind_refresh.is_set() or not self.report_requests.empty()
                         self.rewind_refresh.clear()
-                        if archive_dirty and (requested or rebuild or name_changed or now >= next_archive_refresh):
+                        if archive_dirty and (requested or rebuild or name_changed or today != last_report_day
+                                              or now >= next_archive_refresh):
                             own_name = configured_name
                             fresh = combined_history(db, live_events, own_name)
                             archive_changed = fresh != archive
                             archive = fresh
                             archive_dirty = False
                             next_archive_refresh = now + 25
+                        ready = []
                         if (live_changed or archive_changed or today != last_report_day
                                 or (report_retry is not None and now >= report_retry)):
                             report_retry = None
                             due = scheduled_periods(today, archive.keys())
-                            for key in due:
+                            latest_due = scheduled_periods(today, ())
+                            for key in sorted(due):
                                 data = None, archive.get(key)
                                 if published.get(key) != data:
                                     try:
                                         save_report(REPORTS, *key, *data)
+                                        if key in latest_due and data[1]:
+                                            period, stamp = key
+                                            with db:
+                                                saved = db.execute("""
+                                                    INSERT INTO sync_state (name, value) VALUES (?, ?)
+                                                    ON CONFLICT(name) DO UPDATE SET value=excluded.value
+                                                    WHERE sync_state.value < excluded.value
+                                                """, (f"last_ready_{period.lower()}", stamp))
+                                            if saved.rowcount and config.get("rewind_notifications", {}).get(period, True):
+                                                ready.append(key)
                                         published[key] = data
                                     except OSError:
                                         report_retry = now + 60
@@ -1285,6 +1323,8 @@ class App(QMainWindow):
                         display = (status, history_status, today, scheduled)
                         if rebuild or live_changed or archive_changed or display != previous_display:
                             self.dispatch.emit("data", (summary, archive, status, history_status, scheduled))
+                        if ready:
+                            self.dispatch.emit("rewinds-ready", ready)
                         previous_display = display
                         if check_cloud and self.cloud_folder == folder and not self.stop.is_set():
                             self.back_up_database(db, folder, requested_backup)
@@ -1583,6 +1623,15 @@ class App(QMainWindow):
                     or today != getattr(self, "today", None)):
                 self.history, self.today, self.scheduled = history, today, scheduled
                 self.refresh_dates()
+        elif action == "rewinds-ready":
+            ordered = sorted(value, key=lambda key: REWIND_PERIODS.index(key[0]))
+            if len(ordered) == 1:
+                title = f"Your {ordered[0][0].lower()} rewind is ready"
+                body = "Click to open it in VRC Rewind."
+            else:
+                title = "Your rewinds are ready"
+                body = " · ".join(period for period, _ in ordered) + " · Click to open Rewinds."
+            self.show_tray_message(title, body, ordered[0])
         elif action == "status":
             self.status.setText(value)
         elif action == "lan-status":
@@ -1615,7 +1664,7 @@ class App(QMainWindow):
             if manual:
                 self.open_update()
             elif not already_available:
-                self.tray.showMessage("VRC Rewind update available", f"Open Settings to install {tag} with Windows Setup.")
+                self.show_tray_message("VRC Rewind update available", f"Open Settings to install {tag} with Windows Setup.")
         elif action == "notice":
             QMessageBox.information(self, "VRC Rewind", value)
         elif action == "update-failed":

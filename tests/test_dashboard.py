@@ -59,26 +59,33 @@ class DashboardTests(unittest.TestCase):
                     window.deleteLater()
 
     def test_worker_updates_dashboard_and_generates_reports(self):
+        class RewindDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2024, 12, 2)
+
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             logs = root / "logs"
             logs.mkdir()
-            day = date(date.today().year - 1, 11, 15)
+            day = date(2024, 11, 30)
             (logs / "output_log_test.txt").write_text(
                 f"{day:%Y.%m.%d} 12:00:00 Log - [Behaviour] Entering Room: Test World\n"
                 f"{day:%Y.%m.%d} 12:00:01 Log - [Behaviour] Joining wrld_test\n",
                 encoding="utf-8",
             )
             settings = root / "settings.json"
-            settings.write_text(json.dumps({"logs": str(logs), "updates": False, "startup": False}), encoding="utf-8")
+            settings.write_text(json.dumps({"logs": str(logs), "updates": False, "startup": False,
+                                            "rewind_notifications": {"Monthly": False}}), encoding="utf-8")
             with (
-                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=root / "rewinds"),
+                patch.multiple(app, DATA=root, CONFIG=settings, REPORTS=root / "rewinds", date=RewindDate),
                 patch.object(sys, "argv", ["app.py", "--smoke-test"]),
+                patch.object(app.App, "show_tray_message") as notify,
             ):
                 window = app.App(self.qt)
                 try:
                     loop = QEventLoop()
-                    window.dispatch.connect(lambda action, _: loop.quit() if action == "data" else None)
+                    window.dispatch.connect(lambda action, _: loop.quit() if action == "rewinds-ready" else None)
                     timeout = QTimer()
                     timeout.setSingleShot(True)
                     timeout.timeout.connect(loop.quit)
@@ -88,6 +95,16 @@ class DashboardTests(unittest.TestCase):
                     for period, stamp in app.period_starts(day).items():
                         html = root / "rewinds" / f"{period.lower()}-{stamp}.html"
                         self.assertIn("Test World", html.read_text(encoding="utf-8"))
+                    self.assertFalse(window.rewind_notification_checks["Monthly"].isChecked())
+                    self.assertTrue(window.rewind_notification_checks["Yearly"].isChecked())
+                    notify.assert_called_once_with("Your rewinds are ready",
+                                                   "Weekly · Yearly · Click to open Rewinds.",
+                                                   ("Weekly", "2024-11-24"))
+                    with closing(sqlite3.connect(root / "activity.sqlite3")) as db:
+                        saved = dict(db.execute("SELECT name, value FROM sync_state WHERE name LIKE 'last_ready_%'"))
+                    self.assertEqual(saved, {"last_ready_weekly": "2024-11-24",
+                                             "last_ready_monthly": "2024-11-01",
+                                             "last_ready_yearly": "2024-01-01"})
                     self.assertFalse(hasattr(window, "timer"))
                 finally:
                     window.quit()
